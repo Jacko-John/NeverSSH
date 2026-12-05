@@ -6,7 +6,7 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs
 import { join } from "node:path";
 import { createServer, type Server as TcpServer, type Socket } from "node:net";
 import { Server, utils, type Connection, type SFTPWrapper } from "ssh2";
-import type { Config } from "../src/config";
+import { configSchema, type Config } from "../src/config";
 
 /** Run fixture setup commands through Bun without touching the user's SSH configuration. */
 async function command(argv: string[]): Promise<void> {
@@ -118,12 +118,11 @@ export class SshFixture {
     const sshConfig = join(this.root, "ssh_config");
     await writeFile(join(this.root, "empty_known_hosts"), "");
     await writeFile(sshConfig, `Host untrusted\n  UserKnownHostsFile ${join(this.root, "empty_known_hosts")}\nHost missing-python\n  User missing-python\nHost slow slow-cancel\n  User slow\nHost fixture untrusted missing-python slow slow-cancel\n  HostName 127.0.0.1\n  Port ${address.port}\n  User fixture\nHost *\n  IdentityFile ${userKey}\n  IdentitiesOnly yes\n  GlobalKnownHostsFile /dev/null\n  UserKnownHostsFile ${knownHosts}\n`);
-    this.config = {
-      version: 1, sshConfig, compression: false, maxFileBytes: 4 * 1024 * 1024,
-      maxTaskOutputBytes: 64 * 1024 * 1024, maxArchiveBytes: 1024 * 1024 * 1024,
+    this.config = configSchema.parse({
+      sshConfig, compression: false,
       localTransferRoots: [this.transfers],
       access: { deny: [] },
-    };
+    });
     this.configPath = join(this.root, "config.json");
     await writeFile(this.configPath, JSON.stringify(this.config));
   }

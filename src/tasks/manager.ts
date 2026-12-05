@@ -8,6 +8,7 @@ import { JsonLines } from "../ssh/json-lines";
 import type { SshTransport } from "../ssh/transport";
 import { showsSearchText, viewedFile, type FileView } from "./file-view";
 import { outputEvent, tailEvent, TaskPreview, type PreviewChunk } from "./preview";
+import { waitForTask } from "./wait";
 
 const MAX_ACTIVE_TASKS = 4;
 const MAX_RETAINED_TASKS = 256;
@@ -34,6 +35,7 @@ export type TaskSummary = {
   connection_id: string;
   task_id: string;
   finished: boolean;
+  finished_at?: number | undefined;
   exit_code: number | null;
   reason?: Reason | undefined;
   stop_requested: boolean;
@@ -74,17 +76,17 @@ type Task = {
   reason?: Reason | undefined;
   message?: string | undefined;
   stopRequested: boolean;
+  connectionClosing?: boolean;
   changed: EventEmitter;
 };
 
 /** Task handles belong to one MCP process, including retained status after connection closure. */
 export class TaskManager {
   private readonly tasks = new Map<string, Task>();
-  private readonly ids = new ShortIds();
   private previewSequence = 0;
   private closed = false;
 
-  constructor(private readonly ssh: Pick<SshTransport, "open" | "cwd">) {}
+  constructor(private readonly ssh: Pick<SshTransport, "open" | "cwd">, private readonly ids = new ShortIds()) {}
 
   /** Task IDs are unique in this MCP instance; connection ownership stays internal. */
   private get(taskId: string): Task {
@@ -196,6 +198,7 @@ export class TaskManager {
               task.outputFile = event.outputFile;
               task.preview.through = task.outputBytes = event.outputBytes;
               cleanupStart();
+              if (task.connectionClosing) channel.stopCommand();
               resolve();
             } else if (event.event === "output" && task.started && !task.onDemand) {
               task.preview.output(event);
@@ -212,7 +215,8 @@ export class TaskManager {
               }
               terminal = true;
               task.exitCode = event.exitCode;
-              task.reason = event.reason === "disconnected" ? "connection_closed" : event.reason ?? undefined;
+              task.reason = event.reason === "disconnected" || (task.connectionClosing && event.reason === "cancelled")
+                ? "connection_closed" : event.reason ?? undefined;
               task.message = typeof event.message === "string" ? event.message : undefined;
               task.outputBytes = event.outputBytes;
               task.outputComplete = event.outputComplete;
@@ -282,6 +286,7 @@ export class TaskManager {
     return tasks.map((task) => ({
       connection_id: task.connectionId, task_id: task.id,
       finished: task.finishedAt !== undefined,
+      finished_at: task.finishedAt,
       exit_code: task.finishedAt !== undefined ? task.exitCode : null,
       ...(task.reason ? { reason: task.reason } : {}),
       stop_requested: task.stopRequested,
@@ -330,23 +335,8 @@ export class TaskManager {
   }
 
   /** Wait for channel closure or cancellation. Null leaves the wait without a deadline. */
-  private async wait(task: Task, waitMs: number | null, signal?: AbortSignal): Promise<void> {
-    checkAbort(signal);
-    if (task.finishedAt !== undefined || (waitMs !== null && waitMs <= 0)) return;
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        task.changed.removeListener("change", changed);
-        signal?.removeEventListener("abort", abort);
-      };
-      const done = () => { cleanup(); resolve(); };
-      const changed = () => { if (task.finishedAt !== undefined) done(); };
-      const abort = () => { cleanup(); reject(new ToolError("OPERATION_CANCELLED", "Waiting cancelled")); };
-      const timer = waitMs === null ? undefined : setTimeout(done, waitMs);
-      task.changed.on("change", changed);
-      signal?.addEventListener("abort", abort, { once: true });
-      if (signal?.aborted) abort();
-    });
+  private wait(task: Task, waitMs: number | null, signal?: AbortSignal): Promise<void> {
+    return waitForTask(task.changed, () => task.finishedAt !== undefined, waitMs, signal);
   }
 
   /** Cancel an interrupted initial call so it cannot silently leave an unreported background task. */
@@ -389,6 +379,17 @@ export class TaskManager {
       if (task.finishedAt === undefined) task.channel.cancel();
     }
     return this.snapshot(taskId);
+  }
+
+  /** Request command stops immediately while SSH is still draining transfer cleanup. */
+  requestConnectionClose(connectionId?: string): void {
+    for (const task of this.tasks.values()) {
+      if (task.finishedAt !== undefined || task.stopRequested ||
+          (connectionId !== undefined && task.connectionId !== connectionId)) continue;
+      task.connectionClosing = true;
+      task.stopRequested = true;
+      if (task.started) task.channel?.stopCommand();
+    }
   }
 
   /** Stop owned commands during MCP EOF and refuse further starts. */

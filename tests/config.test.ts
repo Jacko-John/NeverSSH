@@ -17,6 +17,15 @@ test("empty configuration inherits SSH access and rejects credentials and legacy
   expect(config.maxArchiveBytes).toBe(1024 * 1024 * 1024);
   expect(config.compression).toBe(true);
   expect(config.localTransferRoots).toEqual([]);
+  expect(config.maxFileBytes).toBe(4 * 1024 * 1024);
+  expect(config.maxTransferBytes).toBe(64 * 1024 * 1024 * 1024);
+  expect(config.transferTimeoutSeconds).toBe(3600);
+  expect(configSchema.safeParse({ maxFileBytes: 9 * 1024 * 1024 }).success).toBe(false);
+  expect(configSchema.safeParse({ maxTransferBytes: 16 * 1024 * 1024 * 1024 }).success).toBe(true);
+  expect(configSchema.safeParse({ maxTransferBytes: 0 }).success).toBe(false);
+  expect(configSchema.safeParse({ maxTransferBytes: Number.MAX_SAFE_INTEGER + 1 }).success).toBe(false);
+  expect(configSchema.safeParse({ transferTimeoutSeconds: 0 }).success).toBe(false);
+  expect(configSchema.safeParse({ transferTimeoutSeconds: 86401 }).success).toBe(false);
   expect(configSchema.safeParse({ compression: "yes" }).success).toBe(false);
   expect(configSchema.safeParse({ maxTaskOutputBytes: 0 }).success).toBe(false);
   expect(configSchema.safeParse({ maxArchiveBytes: -1 }).success).toBe(false);
@@ -88,6 +97,20 @@ test("omitted or empty transfer roots allow absolute local paths while retaining
     await expect(transferPath(config, root, true)).rejects.toThrow("regular file");
     await expect(transferPath(config, alias, true)).rejects.toThrow("never a symlink");
   }
+});
+
+test("download parents may use an alias whose canonical ancestor is inside a transfer root", async () => {
+  const allowed = join(root, "canonical-transfer-root");
+  const alias = join(root, "allowed-parent-alias");
+  const outside = join(root, "outside-parent");
+  await mkdir(allowed);
+  await mkdir(outside);
+  await symlink(allowed, alias);
+  await symlink(outside, join(allowed, "outside"));
+  const config = configSchema.parse({ localTransferRoots: [allowed] });
+  expect(await transferPath(config, join(alias, "nested", "received.bin"), true))
+    .toBe(join(allowed, "nested", "received.bin"));
+  await expect(transferPath(config, join(alias, "outside", "received.bin"), true)).rejects.toThrow("outside localTransferRoots");
 });
 
 test("access rules restrict requested aliases and effective hosts with deny taking precedence", () => {

@@ -141,9 +141,10 @@ Follow these existing responsibility boundaries:
 | `src/mcp/operation-text.ts`, `src/tasks/text.ts` | Pure presentation of operation and task results |
 | `src/ssh/transport.ts`, `src/ssh/shared-operation.ts`, `src/ssh/openssh.ts`, `src/ssh/discovery.ts` | Connection lifetime, independently cancellable waits for shared startup or SFTP probes, native OpenSSH arguments, and configured SSH candidates |
 | `src/ssh/worker-client.ts`, `src/ssh/request-channel.ts`, `src/ssh/json-lines.ts` | Worker handshake/multiplexing/admission, one request's I/O/cancellation, and bounded protocol framing |
-| `src/tasks/manager.ts` | Bash task lifetime, status, and bounded local previews |
+| `src/tasks/manager.ts`, `src/tasks/wait.ts` | Bash task lifetime, status, bounded local previews, and the shared caller-wait primitive |
 | `src/files/revisions.ts`, `src/remote/file_ops.py` | Local revision tracking and remote file validation/atomic commits |
 | `src/files/transfers.ts`, `src/files/staging.ts` | SFTP, local path validation, private staging files, and bounded payload hashing |
+| `src/files/transfer-tasks.ts` | Background transfer lifetimes, bounded admission and observations, terminal results, and cancellation |
 | `src/workspaces/manager.ts`, `src/workspaces/rules.ts`, `src/workspaces/types.ts`, `src/workspaces/text.ts` | Workspace identities, scoped rule versions and confirmations, typed project context, and workspace/skill presentation |
 | `src/remote/bundle.ts` | Local embedding of Python sources and content-addressed build manifest; this TypeScript module is not executed remotely |
 | `src/remote/worker.py`, `src/remote/helper.py`, `src/remote/archive.py`, `src/remote/build_cache.py` | Remote supervision, commands, archives, and verified build installation |

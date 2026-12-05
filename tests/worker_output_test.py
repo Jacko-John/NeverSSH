@@ -70,7 +70,7 @@ class WorkerOutputTests(unittest.TestCase):
         for exit_codes in ((0,), (2,), (2, 0), (1,), (-signal.SIGTERM,), (-signal.SIGKILL,), (1, 0), (1, 2)):
             with self.subTest(exit_codes=exit_codes):
                 worker = worker_module.Worker({
-                    "maxFileBytes": 1024, "connectionId": "1234abcd", "buildDir": "unused", "buildId": "unused",
+                    "maxFileBytes": 1024, "maxTransferBytes": 8192, "connectionId": "1234abcd", "buildDir": "unused", "buildId": "unused",
                     "serverVersion": "test", "protocol": 1, "archiveFormat": 1,
                     "maxTaskOutputBytes": 1024, "maxArchiveBytes": 8192,
                 })
@@ -104,7 +104,7 @@ class WorkerOutputTests(unittest.TestCase):
                                       "\nexec sleep 30\n")
                 executable.chmod(0o700)
                 worker = worker_module.Worker({
-                    "maxFileBytes": 1024, "connectionId": "1234abcd", "buildDir": "unused", "buildId": "unused",
+                    "maxFileBytes": 1024, "maxTransferBytes": 8192, "connectionId": "1234abcd", "buildDir": "unused", "buildId": "unused",
                     "serverVersion": "test", "protocol": 1, "archiveFormat": 1,
                     "maxTaskOutputBytes": 1024, "maxArchiveBytes": 8192,
                 })
@@ -135,7 +135,7 @@ class WorkerOutputTests(unittest.TestCase):
 
     def test_stalled_output_is_bounded_and_resumes_without_losing_or_reordering_bytes(self):
         worker = worker_module.Worker({
-            "maxFileBytes": 4 * 1024 * 1024, "connectionId": "1234abcd",
+            "maxFileBytes": 4 * 1024 * 1024, "maxTransferBytes": 8192, "connectionId": "1234abcd",
             "buildDir": "unused", "buildId": "unused", "serverVersion": "test",
             "protocol": 1, "archiveFormat": 1, "maxTaskOutputBytes": 1024,
             "maxArchiveBytes": 8192,

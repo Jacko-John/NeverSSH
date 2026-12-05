@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.0
+
+### Upgrade notes
+
+- Uploads and downloads now wait up to 120 seconds by default (configurable from 0 to 600). If the transfer has not finished, the result contains a task ID rather than a success message. Query or wait with `ssh_task_output` and confirm completion before using the destination.
+- SFTP transfers use `maxTransferBytes` (64 GiB by default) instead of `maxFileBytes`. Set the new field explicitly if an existing configuration intentionally restricted transfer sizes.
+
+### Changes
+
+- Run file transfers in the background using the existing task query, list, and stop tools. Report stage progress and retained final results without adding MCP tools.
+- Configure SFTP and remote upload verification timeouts with `transferTimeoutSeconds` (3600 seconds by default). Keep staging, SHA-256 validation, overwrite checks, and atomic publication.
+- Cancel transfers and clean staging before retiring SSH connections. Report uncertain commit and cleanup outcomes without automatically replaying transfers.
+
 ## 0.9.1
 
 - Reconnecting reuses the installed build manifest. If a startup module fails to load and its sources are damaged, the connection can repair an unused build and retry once.

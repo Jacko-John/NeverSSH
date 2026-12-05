@@ -45,7 +45,7 @@ class ChildRequest:
 
 
 class FileRequest:
-    """Run one short file request in a daemon thread while the worker keeps serving I/O."""
+    """Run file work in a daemon thread while the worker keeps serving I/O."""
 
     def __init__(self, execute, request, wake, cancel_event=None):
         self.execute = execute
@@ -74,7 +74,7 @@ class FileRequest:
             self.wake()
 
     def stop(self):
-        """Abandon file results; workspace inspection additionally cancels its owned Git subprocess."""
+        """Abandon results and notify cooperative file operations of cancellation."""
         self.cancelled = True
         if self.cancel_event is not None:
             if self.stopping_at is None:
@@ -87,6 +87,7 @@ class Worker:
 
     def __init__(self, bootstrap_payload):
         self.max_file_bytes = bootstrap_payload["maxFileBytes"]
+        self.max_transfer_bytes = bootstrap_payload["maxTransferBytes"]
         self.connection_id = bootstrap_payload["connectionId"]
         self.build_dir = bootstrap_payload["buildDir"]
         self.build_id = bootstrap_payload["buildId"]
@@ -215,12 +216,18 @@ class Worker:
             "op": operation,
             "cwd": message.get("cwd") or os.path.expanduser("~"),
             "maxFileBytes": self.max_file_bytes,
+            "maxTransferBytes": self.max_transfer_bytes,
             "args": message.get("args", {}),
             "connectionId": self.connection_id,
             **self.archive_limits,
         }
-        if operation in ("read", "write", "edit", "stat", "prepare_upload", "probe", "commit_upload"):
+        if operation in ("read", "write", "edit", "stat", "probe"):
             self.requests[request_id] = FileRequest(file_ops_module.dispatch, request_payload, self.wake)
+            return
+        if operation in ("prepare_upload", "commit_upload"):
+            cancel_event = threading.Event()
+            request_payload["_cancel_event"] = cancel_event
+            self.requests[request_id] = FileRequest(file_ops_module.dispatch, request_payload, self.wake, cancel_event)
             return
         if operation in ("workspace_open", "workspace_context", "workspace_read", "workspace_skill_read"):
             cancel_event = threading.Event()
@@ -467,11 +474,11 @@ class Worker:
         self.stop_maintenance.set()
         for request in self.requests.values():
             request.stop()
-        # All workspace Git polls observe cancellation within 50 ms; share one bounded join budget.
-        workspace_deadline = time.monotonic() + 0.25
+        # Cooperative operations can stop between Git polls or file reads; bound their shared join.
+        file_deadline = time.monotonic() + 0.25
         for request in self.requests.values():
             if isinstance(request, FileRequest) and request.cancel_event is not None:
-                request.thread.join(max(0, workspace_deadline - time.monotonic()))
+                request.thread.join(max(0, file_deadline - time.monotonic()))
         children = [request for request in self.requests.values() if isinstance(request, ChildRequest)]
         deadline = time.monotonic() + 4
         while any(request.process.poll() is None for request in children):

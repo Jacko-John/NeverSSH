@@ -1,9 +1,10 @@
 /** Present command results as readable MCP text while preserving program whitespace. */
 import { hasCompleteResult, type TaskResult, type TaskSummary } from "./manager";
 import { acceptsExitOne } from "./simple-command";
+import type { TransferTaskResult } from "../files/transfer-tasks";
 
 /** Include exact bytes so agents can choose a bounded log-reading strategy. */
-function size(bytes: number): string {
+export function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} bytes`;
   const unit = bytes < 1024 * 1024 ? "KiB" : bytes < 1024 * 1024 * 1024 ? "MiB" : "GiB";
   const divisor = unit === "KiB" ? 1024 : unit === "MiB" ? 1024 * 1024 : 1024 * 1024 * 1024;
@@ -86,10 +87,22 @@ function listStatus(task: TaskSummary): string {
 }
 
 /** List retained tasks without previews; active tasks come first from TaskManager.list. */
-export function taskListText(tasks: TaskSummary[]): string {
-  if (!tasks.length) return "No tasks.";
-  return tasks.map((task) =>
-    `${task.task_id}  ${listStatus(task)}  ${task.connection_id}  ${task.output_file || "-"}`).join("\n");
+export function taskListText(tasks: TaskSummary[], transfers: TransferTaskResult[] = []): string {
+  const rows = [
+    ...tasks.map(task => ({
+      finished: task.finished,
+      finishedAt: task.finished_at,
+      text: `${task.task_id}  ${listStatus(task)}  ${task.connection_id}  ${task.output_file || "-"}`,
+    })),
+    ...transfers.map(task => ({
+      finished: task.finished,
+      finishedAt: task.finished_at,
+      text: `${task.task_id}  ${task.status}  ${task.connection_id}  ${task.type}  ${task.remotePath}`,
+    })),
+  ];
+  rows.sort((left, right) => Number(left.finished) - Number(right.finished) ||
+    (right.finishedAt ?? 0) - (left.finishedAt ?? 0));
+  return rows.length ? rows.map(row => row.text).join("\n") : "No tasks.";
 }
 
 /** Classify the initial invocation while preserving its real exit code for later task queries. */

@@ -4,6 +4,8 @@
   "localTransferRoots": [],
   "compression": true,
   "maxFileBytes": 4194304,
+  "maxTransferBytes": 68719476736,
+  "transferTimeoutSeconds": 3600,
   "maxTaskOutputBytes": 67108864,
   "maxArchiveBytes": 1073741824
 }

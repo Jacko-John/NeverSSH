@@ -5,6 +5,11 @@ import { ToolError } from "../errors";
 
 export type RemoteResult = Record<string, unknown>;
 
+/** A decoded worker error, distinct from a missing or malformed result. */
+export class RemoteOperationError extends ToolError {
+  constructor(message: string) { super("REMOTE_OPERATION_FAILED", message); }
+}
+
 export class RemoteChannel extends EventEmitter {
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
@@ -90,8 +95,8 @@ export class RemoteChannel extends EventEmitter {
         try {
           const response = JSON.parse(stdout.trim());
           if (response.ok && code === 0 && response.result) return resolve(response.result);
-          if (response.error) {
-            return reject(new ToolError("REMOTE_OPERATION_FAILED", `${response.error.code}: ${response.error.message}`));
+          if (typeof response.error?.code === "string" && typeof response.error?.message === "string") {
+            return reject(new RemoteOperationError(`${response.error.code}: ${response.error.message}`));
           }
         } catch {
           // Missing or malformed helper output is reported with transport diagnostics below.

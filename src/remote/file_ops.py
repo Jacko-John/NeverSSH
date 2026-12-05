@@ -34,7 +34,7 @@ def path_for(value, cwd):
 
 
 @contextmanager
-def open_regular_file(filename, limit, follow_symlinks=True):
+def open_regular_file(filename, limit, follow_symlinks=True, limit_name="maxFileBytes"):
     """Check type and size on the opened descriptor before reading it."""
     def opener(path, flags):
         return os.open(path, flags | os.O_NONBLOCK | (0 if follow_symlinks else os.O_NOFOLLOW))
@@ -51,19 +51,23 @@ def open_regular_file(filename, limit, follow_symlinks=True):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Expected a regular file")
         if info.st_size > limit:
-            raise ValueError("File exceeds maxFileBytes; inspect or convert it on the remote host with ssh_bash")
+            message = "File exceeds " + limit_name
+            if limit_name == "maxFileBytes":
+                message += "; inspect or convert it on the remote host with ssh_bash"
+            raise ValueError(message)
         yield handle, info
 
 
-def bounded_chunks(handle, limit, first_read):
+def bounded_chunks(handle, limit, first_read, limit_name="maxFileBytes", cancel_event=None):
     """Read at most one byte past the limit, even if the file grows or reports a size of zero."""
     remaining = limit
     size = first_read
     while True:
+        check_cancel(cancel_event)
         requested = min(size, remaining + 1)
         chunk = handle.read(requested)
         if len(chunk) > remaining:
-            raise ValueError("File grew beyond maxFileBytes")
+            raise ValueError("File grew beyond " + limit_name)
         if chunk:
             yield chunk
         if len(chunk) < requested:
@@ -78,15 +82,29 @@ def load_bytes(filename, limit):
         return b"".join(bounded_chunks(handle, limit, info.st_size + 1)), info
 
 
-def file_digest(filename, limit, follow_symlinks=True):
+def check_cancel(cancel_event):
+    """Stop transfer verification before reading more bytes or publishing the upload."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ValueError("Transfer cancelled")
+
+
+def file_digest(filename, limit, follow_symlinks=True, limit_name="maxFileBytes", cancel_event=None):
     """Return the observed byte count and revision without retaining the payload."""
-    with open_regular_file(filename, limit, follow_symlinks) as (handle, info):
+    check_cancel(cancel_event)
+    with open_regular_file(filename, limit, follow_symlinks, limit_name) as (handle, info):
         sha = hashlib.sha256()
         size = 0
-        for chunk in bounded_chunks(handle, limit, min(info.st_size + 1, FILE_BLOCK_BYTES)):
+        for chunk in bounded_chunks(handle, limit, min(info.st_size + 1, FILE_BLOCK_BYTES),
+                                    limit_name, cancel_event):
             size += len(chunk)
             sha.update(chunk)
         return size, sha.hexdigest()
+
+
+def transfer_digest(filename, request, follow_symlinks=True):
+    """Hash SFTP payloads under the separate transfer budget, never the MCP content budget."""
+    return file_digest(filename, request["maxTransferBytes"], follow_symlinks,
+                       "maxTransferBytes", request.get("_cancel_event"))
 
 
 def digest(data):
@@ -338,9 +356,10 @@ def commit_upload(request):
     filename = os.path.realpath(path_for(args["path"], request["cwd"]))
     temporary = path_for(args["temporary"], request["cwd"])
     try:
+        check_transfer_path(filename, args)
         with mutation_lock(filename):
             # Verify before changing the destination; a failed transfer never becomes visible.
-            size, revision = file_digest(temporary, request["maxFileBytes"], follow_symlinks=False)
+            size, revision = transfer_digest(temporary, request, follow_symlinks=False)
             if revision != args["sha256"]:
                 raise ValueError("Upload size or SHA-256 verification failed")
             expected = args.get("expectedSha256")
@@ -352,12 +371,13 @@ def commit_upload(request):
                 raise ValueError("Upload destination must be a regular file")
             if expected is not None:
                 try:
-                    _, current = file_digest(filename, request["maxFileBytes"])
+                    _, current = transfer_digest(filename, request)
                 except FileNotFoundError:
                     raise ValueError("Content conflict: expected file does not exist") from None
                 if current != expected:
                     raise ValueError("Content conflict: SHA-256 does not match")
 
+            check_cancel(request.get("_cancel_event"))
             # No-overwrite must remain atomic even when an unrelated process creates the file.
             if expected is None and not args.get("overwrite", False):
                 os.link(temporary, filename)
@@ -371,12 +391,21 @@ def commit_upload(request):
             os.unlink(temporary)
 
 
+def check_transfer_path(filename, args):
+    """Refuse a changed canonical target after workspace review or upload preflight."""
+    expected = args.get("expectedPath")
+    if expected is not None and filename != expected:
+        raise ValueError("Transfer target changed after inspection; check the path and retry")
+
+
 def transfer_target(request):
     """Pin the SFTP path and perform the required preflight in one worker request."""
     args = request.get("args", {})
     filename = os.path.realpath(path_for(args["path"], request["cwd"]))
+    check_transfer_path(filename, args)
     upload = request["op"] == "prepare_upload"
     check_revision = upload and args.get("checkRevision", False)
+    check_cancel(request.get("_cancel_event"))
     try:
         info = os.stat(filename)
     except FileNotFoundError:
@@ -387,7 +416,7 @@ def transfer_target(request):
         raise ValueError("Expected a regular file")
     result = {"path": filename, "exists": True}
     if check_revision:
-        _, result["sha256"] = file_digest(filename, request["maxFileBytes"])
+        _, result["sha256"] = transfer_digest(filename, request)
     elif not upload:
         result["size"] = info.st_size
     return result

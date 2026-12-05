@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "n
 import { tmpdir } from "node:os";
 import type { Config } from "../config";
 import { type RemoteResult, SshTransport } from "../ssh/transport";
-import { checkAbort } from "../errors";
+import { bounded, checkAbort, ToolError } from "../errors";
 import { hashPayload, withStagingFile } from "./staging";
 
 /** Keep one wording for every transfer-root rejection. */
@@ -23,16 +23,15 @@ function inside(root: string, path: string): boolean {
 /** Create local parents after checking existing ancestors against any configured boundary. */
 async function ensureParent(config: Config, parent: string): Promise<void> {
   if (config.localTransferRoots.length) {
-    const root = config.localTransferRoots.find((candidate) => inside(candidate, parent));
-    if (!root) throw outsideTransferRoot();
-
     let existing = parent;
     while (!(await stat(existing).then((info) => info.isDirectory()).catch(() => false))) {
       const next = dirname(existing);
       if (next === existing) throw outsideTransferRoot();
       existing = next;
     }
-    if (!inside(root, await realpath(existing))) throw outsideTransferRoot();
+    // Configured roots are canonical; a spelling such as /tmp may itself be a symlink.
+    const canonical = await realpath(existing);
+    if (!config.localTransferRoots.some(root => inside(root, canonical))) throw outsideTransferRoot();
   }
   await mkdir(parent, { recursive: true });
 }
@@ -80,41 +79,103 @@ type TransferTarget = { path: string; exists: boolean; size?: number; sha256?: s
 
 const READ_PAYLOAD = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
-type UploadOptions = { localPath: string; remotePath: string; overwrite: boolean; expectedSha256?: string | undefined };
+export type TransferOptions = {
+  localPath: string;
+  remotePath: string;
+  overwrite: boolean;
+  expectedSha256?: string | undefined;
+  expectedRemotePath?: string | undefined;
+};
+
+/** A stage reports its own bytes; the network stage can sample the temporary file on demand. */
+export type TransferPhase = "preparing" | "transferring" | "verifying" | "verifying_and_committing" | "committing";
+export type TransferProgress = {
+  phase: TransferPhase;
+  bytes?: number | undefined;
+  totalBytes?: number | undefined;
+  sampleBytes?: ((signal: AbortSignal) => Promise<number | undefined>) | undefined;
+  commitRejected?: boolean | undefined;
+};
+type TransferObserver = (progress: TransferProgress) => void;
+
+/** Preserve the original operation failure while exposing an uncertain remote cleanup. */
+export class TransferCleanupError extends ToolError {
+  constructor(readonly original: unknown) {
+    super(original instanceof ToolError ? original.code : "OPERATION_FAILED",
+      (original instanceof Error ? original.message : String(original)) +
+      "\nRemote upload staging cleanup could not be confirmed; inspect the remote directory.");
+  }
+}
+
+function hashingProgress(phase: TransferPhase, observe?: TransferObserver) {
+  if (!observe) return undefined;
+  return (bytes: number, estimatedTotal: number) => observe({
+    phase, bytes, totalBytes: bytes <= estimatedTotal ? estimatedTotal : undefined,
+  });
+}
 
 /** Upload one bounded binary file over SFTP, reusing the authenticated ControlMaster. */
-export async function upload(ssh: SshTransport, connectionId: string, args: UploadOptions, cwd?: string, signal?: AbortSignal): Promise<RemoteResult> {
+export async function upload(ssh: SshTransport, connectionId: string, args: TransferOptions, cwd?: string,
+  signal?: AbortSignal, observe?: TransferObserver): Promise<RemoteResult> {
   checkAbort(signal);
   const requestedSource = await transferPath(ssh.config, args.localPath, false);
   await ssh.prepareSftp(connectionId, signal);
   const filename = await transferPath(ssh.config, requestedSource, false);
   return withStagingFile(join(tmpdir(), "neverssh-upload-"), async snapshot => {
     const handle = await open(filename, READ_PAYLOAD);
-    const { sha256 } = await hashPayload(handle, ssh.config.maxFileBytes, signal, snapshot).finally(() => handle.close());
+    const { sha256, size } = await hashPayload(handle, ssh.config.maxTransferBytes, signal, snapshot,
+      hashingProgress("preparing", observe)).finally(() => handle.close());
     const requested = remotePath(args.remotePath, ssh.cwd(connectionId), cwd);
     const remote = await uploadTarget(ssh, connectionId, args, requested, signal);
     const temporary = posix.join(posix.dirname(remote), `.neverssh-upload-${randomUUID()}`);
     try {
-      await ssh.sftp(connectionId, [`put ${sftpQuote(snapshot)} ${sftpQuote(temporary)}`], signal);
+      const timeoutMs = ssh.config.transferTimeoutSeconds * 1000;
+      observe?.({
+        phase: "transferring", totalBytes: size,
+        sampleBytes: async (sampleSignal) => {
+          const info = await ssh.run(connectionId, "stat", { path: temporary }, undefined, sampleSignal, 1000);
+          return info.exists === true && typeof info.size === "number" ? info.size : undefined;
+        },
+      });
+      await ssh.sftp(connectionId, [`put ${sftpQuote(snapshot)} ${sftpQuote(temporary)}`], signal, timeoutMs);
+      checkAbort(signal);
+      // The worker verifies and atomically commits in one request; its intermediate phase is not observed.
+      observe?.({ phase: "verifying_and_committing" });
       const result = await ssh.run(connectionId, "commit_upload", {
-        path: remote, temporary, overwrite: args.overwrite, sha256,
+        path: remote, expectedPath: remote, temporary, overwrite: args.overwrite, sha256,
         ...(args.expectedSha256 ? { expectedSha256: args.expectedSha256 } : {}),
-      }, undefined, signal);
+      }, undefined, signal, timeoutMs);
       return { ...result, localPath: filename };
     } catch (error) {
       // Cleanup must still run when the request's own cancellation signal has already fired.
-      await ssh.sftp(connectionId, [`rm ${sftpQuote(temporary)}`], undefined, 10000).catch(() => {});
+      if (!(await removeRemoteStaging(ssh, connectionId, temporary))) throw new TransferCleanupError(error);
       throw error;
     }
   });
 }
 
+/** A commit may already have removed staging; an unsuccessful rm alone does not prove a leak. */
+async function removeRemoteStaging(ssh: SshTransport, connectionId: string, temporary: string): Promise<boolean> {
+  try {
+    await ssh.sftp(connectionId, [`rm ${sftpQuote(temporary)}`], undefined, 10000, true);
+    return true;
+  } catch {
+    try {
+      const signal = AbortSignal.timeout(1000);
+      const inspection = ssh.run(connectionId, "stat", { path: temporary }, undefined, signal, 1000, true);
+      const result = await bounded(inspection, 1000, "CLEANUP_TIMEOUT", "Staging inspection timed out");
+      return result.exists === false;
+    } catch { return false; }
+  }
+}
+
 /** Pin the remote target before staging. The worker checks conflicts again at commit. */
-async function uploadTarget(ssh: SshTransport, connectionId: string, args: UploadOptions,
+async function uploadTarget(ssh: SshTransport, connectionId: string, args: TransferOptions,
   requested: string, signal?: AbortSignal): Promise<string> {
   const target = await ssh.run(connectionId, "prepare_upload", {
-    path: requested, ...(args.expectedSha256 && { checkRevision: true }),
-  }, undefined, signal) as unknown as TransferTarget;
+    path: requested, ...(args.expectedRemotePath && { expectedPath: args.expectedRemotePath }),
+    ...(args.expectedSha256 && { checkRevision: true }),
+  }, undefined, signal, args.expectedSha256 ? ssh.config.transferTimeoutSeconds * 1000 : undefined) as unknown as TransferTarget;
   if (args.expectedSha256) {
     if (!target.exists) throw new Error("Content conflict: expected file does not exist");
     if (target.sha256 !== args.expectedSha256) throw new Error("Content conflict: SHA-256 does not match");
@@ -125,9 +186,8 @@ async function uploadTarget(ssh: SshTransport, connectionId: string, args: Uploa
 }
 
 /** Download over SFTP into a private local temporary file before committing atomically. */
-export async function download(ssh: SshTransport, connectionId: string, args: {
-  remotePath: string; localPath: string; overwrite: boolean;
-}, cwd?: string, signal?: AbortSignal): Promise<RemoteResult> {
+export async function download(ssh: SshTransport, connectionId: string, args: TransferOptions,
+  cwd?: string, signal?: AbortSignal, observe?: TransferObserver): Promise<RemoteResult> {
   checkAbort(signal);
   const filename = await transferPath(ssh.config, args.localPath, true);
   await ssh.prepareSftp(connectionId, signal);
@@ -136,23 +196,36 @@ export async function download(ssh: SshTransport, connectionId: string, args: {
   }
   const requested = remotePath(args.remotePath, ssh.cwd(connectionId), cwd);
   // Check existence and size without reading the file; SFTP carries the bytes once.
-  const info = await ssh.run(connectionId, "stat", { path: requested }, undefined, signal) as unknown as TransferTarget;
+  const info = await ssh.run(connectionId, "stat", {
+    path: requested, ...(args.expectedRemotePath && { expectedPath: args.expectedRemotePath }),
+  }, undefined, signal) as unknown as TransferTarget;
   if (!info.exists) throw new Error("Remote file does not exist: " + requested);
-  if (info.size !== undefined && info.size > ssh.config.maxFileBytes) throw new Error("Remote file exceeds maxFileBytes");
+  if (info.size !== undefined && info.size > ssh.config.maxTransferBytes) throw new Error("Remote file exceeds maxTransferBytes");
   const remote = info.path;
   return withStagingFile(join(dirname(filename), ".neverssh-download-"), async temporary => {
-    await ssh.sftp(connectionId, [`get ${sftpQuote(remote)} ${sftpQuote(temporary)}`], signal);
+    observe?.({
+      phase: "transferring", totalBytes: info.size,
+      sampleBytes: async () => (await stat(temporary)).size,
+    });
+    await ssh.sftp(connectionId, [`get ${sftpQuote(remote)} ${sftpQuote(temporary)}`], signal, ssh.config.transferTimeoutSeconds * 1000);
+    observe?.({ phase: "verifying" });
     const handle = await open(temporary, READ_PAYLOAD);
     let payload;
     try {
-      payload = await hashPayload(handle, ssh.config.maxFileBytes, signal);
+      payload = await hashPayload(handle, ssh.config.maxTransferBytes, signal, undefined, hashingProgress("verifying", observe));
       await handle.chmod(0o600);
     } finally { await handle.close(); }
     // Revalidate the destination type and any configured root boundary before committing.
     await transferPath(ssh.config, filename, true);
     checkAbort(signal);
-    if (args.overwrite) await rename(temporary, filename);
-    else await link(temporary, filename);
+    observe?.({ phase: "committing" });
+    try {
+      if (args.overwrite) await rename(temporary, filename);
+      else await link(temporary, filename);
+    } catch (error) {
+      observe?.({ phase: "committing", commitRejected: true });
+      throw error;
+    }
     return { path: remote, localPath: filename, ...payload };
   });
 }

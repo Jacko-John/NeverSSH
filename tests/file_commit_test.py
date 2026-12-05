@@ -27,7 +27,8 @@ class FileCommitTests(unittest.TestCase):
 
     def request(self, operation, **args):
         """Build a worker request without bypassing the real dispatch boundary."""
-        return {"op": operation, "cwd": str(self.root), "maxFileBytes": 1024 * 1024, "args": args}
+        return {"op": operation, "cwd": str(self.root), "maxFileBytes": 1024 * 1024,
+                "maxTransferBytes": 8 * 1024 * 1024, "args": args}
 
     def test_read_recognizes_common_image_signatures_without_filename_hints(self):
         # These short signature samples exercise classification, not pixel decoding.
@@ -320,6 +321,24 @@ class FileCommitTests(unittest.TestCase):
         self.assertEqual(result["path"], str(target.resolve()))
         self.assertEqual(result["sha256"], file_ops.digest(b"contents"))
 
+    def test_transfers_require_the_inspected_canonical_target(self):
+        first = self.root / "first"
+        second = self.root / "second"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        for operation in ("stat", "prepare_upload"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "target changed after inspection"):
+                file_ops.dispatch(self.request(operation, path=str(second), expectedPath=str(first)))
+        temporary = self.root / "upload.staged"
+        temporary.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "target changed after inspection"):
+            file_ops.dispatch(self.request("commit_upload", path=str(second), expectedPath=str(first),
+                                           temporary=str(temporary), overwrite=True,
+                                           sha256=file_ops.digest(b"replacement")))
+        self.assertEqual(first.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+        self.assertFalse(temporary.exists())
+
     def test_content_and_digest_observe_actual_bytes_when_descriptor_size_is_stale(self):
         data = b"ab" * (128 * 1024)
         target = self.root / "growing.txt"
@@ -338,7 +357,7 @@ class FileCommitTests(unittest.TestCase):
         target = self.root / "large.bin"
         target.write_bytes(b"z" * size)
         request = self.request("prepare_upload", path=target.name, checkRevision=True)
-        request["maxFileBytes"] = size
+        request["maxTransferBytes"] = size
         tracemalloc.start()
         try:
             result = file_ops.dispatch(request)
@@ -347,6 +366,62 @@ class FileCommitTests(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual(result["sha256"], file_ops.digest(target.read_bytes()))
         self.assertLess(peak, size // 2)
+
+    def test_upload_commit_and_revision_check_apply_the_transfer_limit(self):
+        target = self.root / "large-target"
+        staged = self.root / "upload.staged"
+        original = b"a" * (2 * 1024 * 1024)
+        updated = b"b" * len(original)
+        target.write_bytes(original)
+        staged.write_bytes(updated)
+        request = self.request("commit_upload", path=str(target), temporary=str(staged),
+                               sha256=file_ops.digest(updated), expectedSha256=file_ops.digest(original))
+        request["maxTransferBytes"] = len(updated)
+        result = file_ops.dispatch(request)
+        self.assertEqual(result["bytesWritten"], len(updated))
+        self.assertEqual(result["sha256"], file_ops.digest(updated))
+        self.assertEqual(target.read_bytes(), updated)
+        self.assertFalse(staged.exists())
+
+        staged.write_bytes(updated + b"x")
+        request["args"]["sha256"] = file_ops.digest(updated + b"x")
+        request["args"]["expectedSha256"] = file_ops.digest(updated)
+        with self.assertRaisesRegex(ValueError, "maxTransferBytes"):
+            file_ops.dispatch(request)
+        self.assertFalse(staged.exists())
+        self.assertEqual(target.read_bytes(), updated)
+
+        # The same target still exceeds the independent content-reading budget.
+        with self.assertRaisesRegex(ValueError, "maxFileBytes"):
+            file_ops.dispatch(self.request("read", path=str(target)))
+
+        preflight = self.request("prepare_upload", path=str(target), checkRevision=True)
+        preflight["maxTransferBytes"] = len(updated) - 1
+        with self.assertRaisesRegex(ValueError, "maxTransferBytes"):
+            file_ops.dispatch(preflight)
+
+    def test_cancelling_transfer_verification_preserves_the_destination(self):
+        target = self.root / "target"
+        staged = self.root / "upload.staged"
+        target.write_bytes(b"original")
+        data = b"z" * (2 * file_ops.FILE_BLOCK_BYTES)
+        staged.write_bytes(data)
+        request = self.request("commit_upload", path=str(target), temporary=str(staged),
+                               sha256=file_ops.digest(data), overwrite=True)
+        cancelled = threading.Event()
+        request["_cancel_event"] = cancelled
+        chunks = file_ops.bounded_chunks
+
+        def cancel_after_first_chunk(*args, **kwargs):
+            for chunk in chunks(*args, **kwargs):
+                yield chunk
+                cancelled.set()
+
+        with patch.object(file_ops, "bounded_chunks", cancel_after_first_chunk):
+            with self.assertRaisesRegex(ValueError, "Transfer cancelled"):
+                file_ops.dispatch(request)
+        self.assertFalse(staged.exists())
+        self.assertEqual(target.read_bytes(), b"original")
 
     def test_upload_cannot_replace_a_nonregular_destination(self):
         target = self.root / "target"

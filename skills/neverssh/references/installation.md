@@ -123,6 +123,8 @@ The server reads `./neverssh.config.json` by default. `--config <path>` or `NEVE
   "localTransferRoots": [],
   "compression": true,
   "maxFileBytes": 4194304,
+  "maxTransferBytes": 68719476736,
+  "transferTimeoutSeconds": 3600,
   "maxTaskOutputBytes": 67108864,
   "maxArchiveBytes": 1073741824
 }
@@ -131,7 +133,9 @@ The server reads `./neverssh.config.json` by default. `--config <path>` or `NEVE
 - `access.allow` and `access.deny`: each rule requires `host` and may include `user` and `port`. Fields within one rule must all match. `deny` wins. Omitting `allow` opens all targets; an empty array closes everything. `host` matching is case-insensitive and `user` matching is case-sensitive; both accept `*` and `?`. Rules match names, not DNS equivalence.
 - `localTransferRoots`: omitted or `[]` leaves local directories unrestricted. Uploads and downloads use each call's absolute `localPath` on the machine running MCP, independently of the remote workspace and `cwd`. A nonempty list restricts canonical local paths to those directories, including through symlinks. Each entry must be an existing directory; relative entries resolve from the configuration file's directory. File type, size, overwrite, atomic commit, and cancellation checks apply in both modes.
 - `compression` defaults to `true` and covers worker and SFTP traffic.
-- `maxFileBytes` defaults to 4 MiB with a maximum of 8 MiB. `maxTaskOutputBytes` defaults to 64 MiB and `maxArchiveBytes` to 1 GiB.
+- `maxFileBytes` controls MCP file-content operations (4 MiB by default, maximum 8 MiB). SFTP uses its own `maxTransferBytes` limit (64 GiB per file by default, in bytes); an existing `maxFileBytes` setting no longer limits transfers.
+- `transferTimeoutSeconds` defaults to 3600 seconds and applies separately to the SFTP data transfer and each remote upload verification request. Customize it for slow links; upload/download foreground waits are independent (120 seconds by default, maximum 600). Use task queries for longer transfers, with a client timeout sufficient for the chosen wait.
+- `maxTaskOutputBytes` defaults to 64 MiB and `maxArchiveBytes` to 1 GiB.
 
 Restart the MCP server or session after changing configuration.
 
@@ -158,5 +162,6 @@ Without a host, the command lists candidates. With a host, it opens a temporary 
 | `BUILD_UNAVAILABLE` | Remote home is not writable, or the build cache cannot be installed | Check home permissions and `~/.neverssh/builds` |
 | `BUILD_MISMATCH` | Local and remote worker builds differ | Reconnect; if it persists, inspect the affected remote build cache |
 | `SFTP_UNAVAILABLE` | SFTP subsystem is disabled | Enable the subsystem, or proceed without transfers |
+| `SFTP_TIMEOUT` | Transfer exceeded its time limit | Check the link and adjust `transferTimeoutSeconds` and the client's tool timeout if needed |
 | `CONNECT_TIMEOUT` | Slow network or SSH setup | Raise `timeout_seconds` on `ssh_connect` (1-180) |
 | `CONNECTION_BUSY` | 64 connections are registered | Close unused connections |

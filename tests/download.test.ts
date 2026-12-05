@@ -254,12 +254,16 @@ test("the size limit accepts its exact boundary and rejects a growing source wit
   const localPath = join(fixture.transfers, "bounded-destination");
   const originalBytes = Buffer.alloc(limit, 0x61);
   await files.writeFile(remotePath, originalBytes);
-  const limited = new SshTransport({ ...fixture.config, maxFileBytes: limit });
+  const limited = new SshTransport({ ...fixture.config, maxTransferBytes: limit });
   try {
     const connected = (await limited.connect({ host: "fixture" })).connection_id;
     if (typeof connected !== "string") throw new Error("Missing fixture connection handle");
     const result = await download(limited, connected, { remotePath, localPath, overwrite: false });
     expect(result.size).toBe(limit);
+    expect(await files.readFile(localPath)).toEqual(originalBytes);
+
+    await files.writeFile(remotePath, Buffer.alloc(limit + 1, 0x62));
+    await expect(download(limited, connected, { remotePath, localPath, overwrite: true })).rejects.toThrow("maxTransferBytes");
     expect(await files.readFile(localPath)).toEqual(originalBytes);
 
     await files.writeFile(remotePath, "small when checked\n");
@@ -269,7 +273,7 @@ test("the size limit accepts its exact boundary and rejects a growing source wit
       return originalSftp(...args);
     });
     try {
-      await expect(download(limited, connected, { remotePath, localPath, overwrite: true })).rejects.toThrow("maxFileBytes");
+      await expect(download(limited, connected, { remotePath, localPath, overwrite: true })).rejects.toThrow("maxTransferBytes");
     } finally { hook.mockRestore(); }
     expect(await files.readFile(localPath)).toEqual(originalBytes);
     expect((await files.readdir(fixture.transfers)).filter((name) => name.startsWith(".neverssh-"))).toEqual([]);

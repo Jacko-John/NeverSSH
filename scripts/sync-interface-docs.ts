@@ -24,8 +24,9 @@ type Schema = {
 
 /** Describe caller-visible meaning here; types, defaults, and bounds come from the MCP schemas. */
 const taskScope = {
-  task_id: "ssh_bash 返回的 task_ 加 8 位十六进制任务 ID。",
+  task_id: "ssh_bash、ssh_upload 或 ssh_download 返回的 task_ 加 8 位十六进制任务 ID。",
 };
+const transferWait = "前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。";
 const operationScope = {
   connection_id: "远端连接 ID；与 workspace_id 必须且只能填写一个。",
   workspace_id: "远端工作区 ID；与 connection_id 必须且只能填写一个。",
@@ -53,7 +54,7 @@ const descriptions: Record<string, Record<string, string>> = {
   },
   "ssh_task_output.input": {
     ...taskScope,
-    wait_seconds: "设为 -1 等到任务结束。计时等待取 0～300 秒，支持小数，0 表示立即查询当前预览。获取远端预览最多另等 5 秒。",
+    wait_seconds: "设为 -1 等到任务结束。计时等待取 0～300 秒，支持小数，0 表示立即查询。Bash 预览最多另等 5 秒，传输进度采样最多另等 1 秒。",
   },
   "ssh_task_stop.input": taskScope,
   "ssh_task_list.input": {
@@ -91,6 +92,7 @@ const descriptions: Record<string, Record<string, string>> = {
   "ssh_upload.input": {
     ...fileScope,
     cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
+    wait_seconds: transferWait,
     localPath: "本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。",
     remotePath: "目标远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。",
     overwrite: "显式允许覆盖已存在的远端文件。",
@@ -99,6 +101,7 @@ const descriptions: Record<string, Record<string, string>> = {
   "ssh_download.input": {
     ...fileScope,
     cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
+    wait_seconds: transferWait,
     remotePath: "要下载的远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。",
     localPath: "本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。",
     overwrite: "显式允许覆盖已存在的本地文件。",

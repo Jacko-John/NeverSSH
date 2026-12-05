@@ -5,8 +5,8 @@ import { MAX_KNOWN_RULES } from "../workspaces/rules";
 
 const shortId = z.string().refine((value) => /^[a-f0-9]{8}$/.test(value), "Use the short ID returned by ssh_connect");
 export const connectionId = shortId.describe("Short connection_id returned by ssh_connect in this MCP instance.");
-const taskId = z.string().refine((value) => /^task_[a-f0-9]{8}$/.test(value), "Use the task_id returned by ssh_bash")
-  .describe("Prefixed task_id returned by ssh_bash; unique within this MCP instance.");
+const taskId = z.string().refine((value) => /^task_[a-f0-9]{8}$/.test(value), "Use the task_id returned by ssh_bash, ssh_upload, or ssh_download")
+  .describe("Task handle returned by a command or transfer; unique within this MCP instance.");
 const taskScope = { task_id: taskId };
 const workspaceId = z.string().refine((value) => /^ws_[a-f0-9]{8}$/.test(value), "Use the workspace_id returned by ssh_workspace_open")
   .describe("Workspace handle returned by ssh_workspace_open in this MCP instance.");
@@ -98,6 +98,8 @@ const filePath = cleanString.max(4096).describe("Remote file path; relative to t
 const transferScope = {
   ...fileScope,
   cwd: remotePath.optional().describe("Remote working directory; defaults to the workspace root or remote HOME. localPath always stays local."),
+  wait_seconds: z.number().min(0).max(600).default(120)
+    .describe("Seconds to wait for completion before returning a background task ID. Use 0 to return immediately; the transfer continues."),
 };
 const hash = z.string().refine((value) => /^[a-f0-9]{64}$/.test(value), "Use a lowercase hex SHA-256").optional();
 

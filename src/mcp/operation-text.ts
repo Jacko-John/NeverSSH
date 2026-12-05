@@ -1,5 +1,7 @@
 /** Concise model-facing text for connection, file, and transfer results. */
 import type { RemoteResult } from "../ssh/request-channel";
+import type { TransferTaskResult } from "../files/transfer-tasks";
+import { size } from "../tasks/text";
 
 type Item = Record<string, unknown>;
 const text = (value: unknown): string => typeof value === "string" ? value : "";
@@ -65,4 +67,30 @@ export function uploadText(value: RemoteResult): string {
 
 export function downloadText(value: RemoteResult): string {
   return `Downloaded ${text(value.path)} to ${text(value.localPath)} (${count(value.size)} bytes).\nSHA-256: ${text(value.sha256)}`;
+}
+
+/** Completed short transfers keep their original result. Background queries include their handle. */
+export function transferTaskText(task: TransferTaskResult, initialWait?: number): { text: string; isError: boolean } {
+  const result = task.result && (task.type === "upload" ? uploadText(task.result) : downloadText(task.result));
+  const initial = initialWait !== undefined;
+  if (initial && initialWait > 0 && task.finished && task.status !== "unknown") {
+    if (result) return { text: result, isError: false };
+    if (task.error) return { text: task.error, isError: true };
+  }
+  const state = task.status === "verifying_and_committing" ? "verifying and committing" : task.status;
+  const lines = [`Task: ${task.task_id} (${state})`, `Type: ${task.type}`,
+    `Local: ${task.localPath}`, `Remote: ${task.remotePath}`];
+  if (!task.finished && task.bytes !== undefined) {
+    const total = task.totalBytes;
+    const percent = total !== undefined && total > 0 && task.bytes <= total ? ` (${(task.bytes / total * 100).toFixed(1)}%)` : "";
+    const denominator = total === undefined ? "" : ` / ${size(total)}${percent}`;
+    lines.push(`Progress${task.approximate ? " (approximate)" : ""}: ${size(task.bytes)}${denominator}`);
+  } else if (!task.finished && task.totalBytes !== undefined) {
+    lines.push(`Expected size: ${size(task.totalBytes)}; progress not yet observed.`);
+  }
+  if (result) lines.push("", result);
+  if (task.error) lines.push("", task.error);
+  if (task.status === "unknown") lines.push("Commit result is unconfirmed. Inspect the destination before retrying.");
+  if (!task.finished) lines.push("Use ssh_task_output with this task_id to query or wait for completion.");
+  return { text: lines.join("\n"), isError: initial && task.finished && task.status !== "completed" };
 }

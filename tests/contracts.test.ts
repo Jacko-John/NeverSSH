@@ -160,7 +160,7 @@ test("all documented requests validate against registered inputs and results use
           expect(text).toMatch(/^task_[a-f0-9]{8}  /m);
         } else if (name.startsWith("ssh_task_") || name === "ssh_bash") {
           if (text!.includes("Task:")) expect(text).toMatch(/^Task: task_[a-f0-9]{8}/m);
-          if (name !== "ssh_bash") expect(text).toMatch(/^Exit code: /m);
+          if (name !== "ssh_bash" && !/^Type: (upload|download)$/m.test(text!)) expect(text).toMatch(/^Exit code: /m);
         }
         outputs++;
       }
@@ -315,6 +315,8 @@ test("connection inputs reject host overrides on follow-up calls and invalid com
 test("timed waits accept fractional seconds and enforce distinct caps", () => {
   const cases = [
     { schema: commandContracts.ssh_bash.input, max: 600, args: { connection_id: "1234abcd", command: "true" } },
+    { schema: toolContracts.ssh_upload.input, max: 600, args: { connection_id: "1234abcd", localPath: "/tmp/in", remotePath: "in" } },
+    { schema: toolContracts.ssh_download.input, max: 600, args: { connection_id: "1234abcd", localPath: "/tmp/out", remotePath: "out" } },
     { schema: commandContracts.ssh_task_output.input, max: 300, args: { task_id: "task_abcd1234" } },
   ];
   for (const { schema, args, max } of cases) {
@@ -325,6 +327,12 @@ test("timed waits accept fractional seconds and enforce distinct caps", () => {
       expect(schema.safeParse({ ...args, wait_seconds }).success).toBe(false);
     }
     expect(schema.safeParse({ ...args, wait_ms: 1000 }).success).toBe(false);
+  }
+  const transfer = { connection_id: "1234abcd", localPath: "/tmp/in", remotePath: "in" };
+  for (const schema of [toolContracts.ssh_upload.input, toolContracts.ssh_download.input]) {
+    expect(schema.parse(transfer).wait_seconds).toBe(120);
+    expect(schema.safeParse({ ...transfer, wait_seconds: -1 }).success).toBe(false);
+    expect(schema.safeParse({ ...transfer, run_in_background: true }).success).toBe(false);
   }
   expect(connectionContracts.ssh_connect.input.safeParse({ host: "dev", timeout_seconds: 1.5 }).success).toBe(true);
   expect(connectionContracts.ssh_connect.input.safeParse({ host: "dev", timeout_ms: 60000 }).success).toBe(false);

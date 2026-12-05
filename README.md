@@ -48,6 +48,8 @@ cp neverssh.config.example.json neverssh.config.json
   "localTransferRoots": [],
   "compression": true,
   "maxFileBytes": 4194304,
+  "maxTransferBytes": 68719476736,
+  "transferTimeoutSeconds": 3600,
   "maxTaskOutputBytes": 67108864,
   "maxArchiveBytes": 1073741824
 }
@@ -219,9 +221,9 @@ Connection: 7a2c9d4f
 
 `ssh_bash` 的短命令成功完成时，操作结果只有程序输出。后台运行、等待到期、输出截断或失败时，响应还会提供任务 ID、状态和远端日志信息。工作区规则有变化时，在独立的第二个文本块中附上提示。后台任务可以用 `task_id` 调用 `ssh_task_output` 查询或等待，也可以用 `ssh_task_stop` 停止。
 
-`ssh_task_list` 列出有未读输出的任务。前台命令结束后，只要 `ssh_bash` 已完整返回结果，就会标为已读，报错也一样。想回看报错时，可用原响应中的 `task_id` 调用 `ssh_task_output`。
+`ssh_task_list` 列出有未读输出的 Bash 任务，以及所有活动传输和未读取最终结果的传输任务。前台命令结束后，只要 `ssh_bash` 已完整返回结果，就会标为已读，报错也一样。想回看任务时，可用原响应中的 `task_id` 调用 `ssh_task_output`。
 
-使用 `wait_seconds` 计时等待时，`ssh_bash` 默认 120 秒，上限 600 秒。`ssh_task_output` 默认 30 秒，上限 300 秒。两者都支持小数。等待到期后原进程继续运行，设置 `run_in_background: true` 可在启动后立即返回。单独运行 `rg`、`grep` 等命令时，退出码 1 也能作为正常结果返回，例如一次没有匹配项的搜索。
+使用 `wait_seconds` 计时等待时，`ssh_bash`、`ssh_upload` 和 `ssh_download` 默认 120 秒，上限 600 秒。`ssh_task_output` 默认 30 秒，上限 300 秒。均支持小数。等待到期后原任务继续运行；设置 0 可立即返回任务 ID，Bash 也支持 `run_in_background: true`。单独运行 `rg`、`grep` 等命令时，退出码 1 也能作为正常结果返回，例如一次没有匹配项的搜索。
 
 需要等长任务结束时，先用 `ssh_bash` 设置 `run_in_background: true` 获取任务 ID，再用这个 ID 调用 `ssh_task_output`。
 
@@ -245,18 +247,30 @@ Connection: 7a2c9d4f
 
 传输仍检查普通文件、大小、覆盖权限和取消状态，下载先暂存再原子提交。两种工具使用 SFTP，复用已认证的 ControlMaster；`compression: true`（默认）同时压缩 worker 和 SFTP 的 SSH 流量。
 
-- 每条连接最多 4 个活动命令、8 个并行请求和 64 个排队请求；SSH 只为 worker 保留一个 session channel。
+上传和下载默认前台等 120 秒（可设置 0～600 秒）。到期后返回任务 ID，传输在当前 MCP 进程中继续。显式设置 0 时立即取得任务 ID，例如：
+
+```json
+{"connection_id":"7a2c9d4f","remotePath":"/data/checkpoint.bin","localPath":"/Users/me/checkpoint.bin","wait_seconds":0}
+```
+
+使用返回的 ID 调用 `ssh_task_output`，可以查询暂存文件的近似字节进度，或设 `wait_seconds=-1` 等待结束；`ssh_task_stop` 取消传输。只有收到成功结果才能使用目标文件，100% 的网络传输进度仍可能需要校验与提交。初始调用被取消会请求停止任务；取消后续查询不会中止传输。旧客户端不能再假定上传、下载工具成功返回就代表文件已经到达，应识别后台任务并等待其最终状态。
+
+- 单个传输文件默认最多 64 GiB（`maxTransferBytes`，单位为字节），独立于读写编辑工具的 `maxFileBytes`。文件内容通过 SFTP 传输，不进入 MCP 响应；暂存和 SHA-256 校验按块处理，不需要把整个文件载入内存。
+- `transferTimeoutSeconds` 默认 3600 秒（1 小时），用于实际 SFTP 上传、下载以及远端上传的哈希校验请求，可配置为 1～86400 秒，与每次工具调用的等待时间独立。上传需要本机临时目录和远端目标目录各有足够空间，下载需要本地目标所在文件系统有足够的暂存空间。
+
+- 每条连接最多 4 个活动命令、8 个并行请求和 64 个排队请求；worker 使用一个 SSH session channel，SFTP 使用独立的 channel。
+- 每条连接最多 2 个活动传输，整个 MCP 实例最多 8 个；达到上限时拒绝新传输，等待或停止已有任务后再提交。
 - 连接注册表最多保留 64 项；容量紧张时移除已关闭记录。ID 在当前实例中不重复分配。
-- 本地内联预览最多保留最近 64 KiB 或 4096 个片段；任务表最多 256 项。新任务启动时移除结束已满 14 天的本地记录，容量紧张时可提前移除已结束记录；远端日志保留期不受影响。
+- 本地内联预览最多保留最近 64 KiB 或 4096 个片段；Bash 和传输任务表各最多 256 项。新任务启动时移除结束已满 14 天的本地记录，容量紧张时可提前移除已结束记录；远端日志保留期不受影响。
 - 默认每任务日志最多 64 MiB，远端同一用户归档总量最多 1 GiB，分别使用 `maxTaskOutputBytes` 和 `maxArchiveBytes` 调整。达到预算时停止任务或拒绝启动，明确报告日志不完整，不提前删除未过期日志。计数只包括日志内容，不是整个文件系统的磁盘配额。
-- 文件和传输默认上限 4 MiB，可配置到 8 MiB。精确编辑要求 UTF-8。读取其他文本编码时，无法解码的字节显示为 �。完整读取后可用 `ssh_write_file` 提供干净的 UTF-8 全文进行转换。
+- 读取、写入和编辑的文件内容默认上限 4 MiB，可配置到 8 MiB（`maxFileBytes`）。旧配置中的该字段不再限制 SFTP；若需要限制传输文件大小，请明确设置 `maxTransferBytes`。精确编辑要求 UTF-8。读取其他文本编码时，无法解码的字节显示为 �。完整读取后可用 `ssh_write_file` 提供干净的 UTF-8 全文进行转换。
 - 同一 worker 对同一文件的文本写入、编辑和上传提交会串行校验版本。禁止覆盖的上传以原子的创建操作提交；文本写入和编辑保留 Unix mode 和所有者，SFTP 上传不保证保留它们。两者都不保证 ACL、扩展属性和硬链接关系；哈希校验不构成跨进程事务锁。
 
 ## 生命周期与信任范围
 
 连接默认不设空闲过期时间。任务结束或长时间没有工具调用时，连接和 worker 继续保留，后续任务可复用同一个 `connection_id`。建连超时只限制连接准备；命令等待到期不影响连接和任务寿命。
 
-`ssh_close` 强制关闭指定连接，同时取消活动任务和操作。连接失效时结束会话，MCP 退出时统一清理活动任务和连接。`remote_cleanup` 区分已确认收尾与远端状态未知。
+`ssh_close` 强制关闭指定连接，同时取消活动任务和操作。连接失效时结束会话，MCP 退出时统一清理活动任务和连接。关闭前先尝试取消传输并清理暂存文件；无法确认的远端提交或清理会通过任务状态报告。`remote_cleanup` 区分已确认收尾与远端状态未知。后台任务不跨 MCP 重启继续运行，传输不自动重连或续传。
 
 停止任务和正常断开会清理管理的命令进程组；刻意脱离会话的守护进程可能不在管理范围内。失效连接会从 `ssh_sessions` 的结果中移除。工具不会自动重连或重放命令与写入，重新连接后需先检查远端实际状态。
 
@@ -286,8 +300,8 @@ JavaScript/TypeScript 使用 Bun。本地 Python 检查和测试解释器由 uv 
 推送 `v*` 标签会触发 GitHub Actions：
 
 ```sh
-git tag -a v0.9.1 -m "NeverSSH 0.9.1"
-git push origin v0.9.1
+git tag -a v0.10.0 -m "NeverSSH 0.10.0"
+git push origin v0.10.0
 ```
 
 工作流运行检查、测试和构建，并上传 `neverssh.js`、`neverssh` launcher 和 `neverssh.config.example.json` 到对应 Release。launcher 在后台解析 `releases/latest`，新标签在用户下一次启动时生效，无需修改 MCP 配置。

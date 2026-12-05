@@ -55,7 +55,8 @@ After conversation compaction or loss of project context, reopen with the same c
 - Use `ssh_upload` for the user's existing local files or an explicit transfer requirement. Use `ssh_download` when a file needs to be retrieved locally. Keep ordinary project development remote: local temporary files followed by upload, and download-edit-upload round trips, are not the default workflow. A task that requires a local-only tool can justify transferring the relevant files; decide from that specific requirement.
 - `ssh_upload` / `ssh_download` use each call's `localPath`, an absolute path on the machine running MCP. No directory configuration is required. `file_path`, `cwd`, and `remotePath` are remote; a workspace root does not resolve `localPath`.
 - Omitting `localTransferRoots` or setting it to `[]` leaves local directories unrestricted. A nonempty list restricts canonical local paths to those directories, including through symlinks.
-- Transfers still require regular files within `maxFileBytes`. Downloads refuse symlink destinations, create missing parents, and commit atomically after validation. Existing destinations need `overwrite=true`, or `expectedSha256` for uploads; cancellation checks still apply. SFTP must be available on both ends.
+- Upload and download use `wait_seconds` (default 120, maximum 600). Use 0 for immediate background execution. If the result contains a task ID and is not completed, continue other work or query `ssh_task_output({task_id,wait_seconds:-1})` before using the destination. Use 0 on the query to inspect progress; network progress is approximate and 100% is not a verified commit. Find active or unread transfer tasks with `ssh_task_list`; cancel with `ssh_task_stop`. Cancelling a query does not cancel the transfer. Closing the connection or MCP instance cancels its transfers; tasks do not survive restart.
+- Transfers require regular files within `maxTransferBytes` (default 64 GiB), independently of the MCP file-content limit `maxFileBytes`. Actual SFTP transfers and remote upload verification each have a configurable `transferTimeoutSeconds` deadline (default 3600 seconds), independent of foreground wait. Ensure enough local and remote disk space for staging. Downloads refuse symlink destinations, create missing parents, and commit atomically after validation. Existing destinations need `overwrite=true`, or `expectedSha256` for uploads; cancellation checks still apply. SFTP must be available on both ends.
 
 ## When it fails
 
@@ -68,6 +69,7 @@ After conversation compaction or loss of project context, reopen with the same c
 - `TARGET_DENIED`: local policy. Report it; do not try another spelling.
 - `FILE_NOT_READ` or a stale edit: read the file again.
 - `SFTP_UNAVAILABLE`: report it; do not route the transfer another way.
+- `SFTP_TIMEOUT`: check the network and the configured `transferTimeoutSeconds`. Use task queries for long transfers instead of repeating the transfer call. An `unknown` task means the commit outcome could not be confirmed: inspect the destination before retrying.
 - `RUNTIME_UNSUPPORTED` / `BUILD_UNAVAILABLE`: remote environment. Report it; do not install packages without approval.
 
 ## Trust

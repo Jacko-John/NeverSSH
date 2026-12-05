@@ -79,13 +79,13 @@ export class WorkerClient {
   }
 
   /** Supply the cache verifier first. A warm remote can start without another exchange. */
-  async initialize(config: Pick<Config, "maxFileBytes" | "maxTaskOutputBytes" | "maxArchiveBytes">, signal: AbortSignal): Promise<void> {
-    const { maxFileBytes, maxTaskOutputBytes, maxArchiveBytes } = config;
+  async initialize(config: Pick<Config, "maxFileBytes" | "maxTransferBytes" | "maxTaskOutputBytes" | "maxArchiveBytes">, signal: AbortSignal): Promise<void> {
+    const { maxFileBytes, maxTransferBytes, maxTaskOutputBytes, maxArchiveBytes } = config;
     this.send({
       buildId: BUILD_ID, manifest: BUILD_MANIFEST, bootstrap: cacheLoader,
       serverVersion: SERVER_VERSION, protocol: PROTOCOL_VERSION, archiveFormat: ARCHIVE_FORMAT,
       connectionId: this.connectionId,
-      maxFileBytes, maxTaskOutputBytes, maxArchiveBytes,
+      maxFileBytes, maxTransferBytes, maxTaskOutputBytes, maxArchiveBytes,
     });
     await bounded(this.hello.promise, 30000, "CONNECT_TIMEOUT", "Remote worker handshake timed out", signal);
   }

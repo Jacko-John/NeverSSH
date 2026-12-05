@@ -42,6 +42,8 @@ export const configSchema = z.strictObject({
   localTransferRoots: z.array(cleanString).default([]),
   compression: z.boolean().default(true),
   maxFileBytes: z.number().int().min(1024).max(8 * 1024 * 1024).default(4 * 1024 * 1024),
+  maxTransferBytes: z.number().int().min(1024).max(Number.MAX_SAFE_INTEGER).default(64 * 1024 * 1024 * 1024),
+  transferTimeoutSeconds: z.number().int().min(1).max(86400).default(3600),
   maxTaskOutputBytes: z.number().int().min(1024).max(Number.MAX_SAFE_INTEGER).default(64 * 1024 * 1024),
   maxArchiveBytes: z.number().int().min(1024).max(Number.MAX_SAFE_INTEGER).default(1024 * 1024 * 1024),
 });

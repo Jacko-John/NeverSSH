@@ -1,6 +1,6 @@
 # NeverSSH 工具接口
 
-连接时传入服务器地址、账号和端口。取得短 `connection_id` 后，可以直接操作远端，也可以用 `ssh_workspace_open` 打开项目。命令和文件工具必须且只能填写 `connection_id` 或 `workspace_id` 中的一个；任务工具使用 `ssh_bash` 在后台、等待到期、截断或失败时返回的 `task_id`。
+连接时传入服务器地址、账号和端口。取得短 `connection_id` 后，可以直接操作远端，也可以用 `ssh_workspace_open` 打开项目。命令和文件工具必须且只能填写 `connection_id` 或 `workspace_id` 中的一个；任务工具使用 `ssh_bash`、`ssh_upload` 或 `ssh_download` 返回的 `task_id`。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -11,9 +11,9 @@
 | [ssh_workspace_open](#ssh_workspace_open) | 打开远程项目并取得开发上下文 |
 | [ssh_skill_read](#ssh_skill_read) | 按需读取远端 skill 及其文本资源 |
 | [ssh_bash](#ssh_bash) | 运行 Bash，直接取得结果或转入后台 |
-| [ssh_task_output](#ssh_task_output) | 查询任务，或等待结束 |
-| [ssh_task_stop](#ssh_task_stop) | 停止任务及其普通子进程 |
-| [ssh_task_list](#ssh_task_list) | 列出尚未读取输出的任务 |
+| [ssh_task_output](#ssh_task_output) | 查询命令输出、传输进度或等待结束 |
+| [ssh_task_stop](#ssh_task_stop) | 停止命令或取消传输 |
+| [ssh_task_list](#ssh_task_list) | 列出尚未读取的任务及所有活动传输 |
 | [ssh_read_file](#ssh_read_file) | 读取远端文本、图片或 Jupyter 笔记本 |
 | [ssh_write_file](#ssh_write_file) | 创建或覆盖远端文本文件 |
 | [ssh_edit_file](#ssh_edit_file) | 精确替换远端文本 |
@@ -219,7 +219,7 @@ Closed 7a2c9d4f (remote cleanup confirmed).
 
 ### 行为和失败情况
 
-调用后停止接收新操作，取消活动命令、正在执行和排队的操作，清理连接管理的资源后关闭。连接随即从 `ssh_sessions` 中移除。
+调用后停止接收新操作，取消活动命令、传输及正在执行和排队的操作，连接随即从 `ssh_sessions` 中移除。活动传输最多有 15 秒用于取消和暂存清理；期间仅内部清理操作可使用该 SSH 连接，随后关闭连接。
 
 已完成的写入不会回滚。已收集的任务输出仍可通过原任务 ID 查询。
 
@@ -443,18 +443,18 @@ Log: /home/developer/.neverssh/sessions/7a2c9d4f/task_c2f091ab.log (28 bytes so 
 
 ## ssh_task_output
 
-用当前 MCP 实例返回的 `task_id` 查询任务或等待它结束。结果包含状态、已知退出码、输出大小和可重复读取的预览。输出被截断或日志不完整时附带日志路径。反复查询可能包含相同文本。
+用当前 MCP 实例返回的 `task_id` 查询 Bash 或传输任务，或等待它结束。Bash 返回状态、已知退出码、输出大小和可重复读取的预览；传输返回当前阶段、可观测的进度或最终结果，不产生 Bash 日志或退出码。
 
 ### 参数
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `task_id` | string | 是 | 无 | ssh_bash 返回的 task_ 加 8 位十六进制任务 ID。 |
-| `wait_seconds` | -1 / number | 否 | `30` | 设为 -1 等到任务结束。计时等待取 0～300 秒，支持小数，0 表示立即查询当前预览。获取远端预览最多另等 5 秒。 |
+| `task_id` | string | 是 | 无 | ssh_bash、ssh_upload 或 ssh_download 返回的 task_ 加 8 位十六进制任务 ID。 |
+| `wait_seconds` | -1 / number | 否 | `30` | 设为 -1 等到任务结束。计时等待取 0～300 秒，支持小数，0 表示立即查询。Bash 预览最多另等 5 秒，传输进度采样最多另等 1 秒。 |
 
 ### 返回
 
-任务结束时直接返回保存的预览。任务仍在运行且输出较多时，查询会向远端取一次最新预览，最多另等 5 秒。`wait_seconds=0` 会跳过等待命令结束这一步。预览超时会返回 `TASK_PREVIEW_TIMEOUT`，可以用同一任务 ID 重试。查询超时或取消时，命令继续运行。查询成功后，返回时看到的输出会标记为已读，后续的新输出会让任务重新出现在 `ssh_task_list` 中。
+Bash 任务结束时直接返回保存的预览。任务仍在运行且输出较多时，查询会向远端取一次最新预览，最多另等 5 秒。`wait_seconds=0` 会跳过等待任务结束这一步。Bash 预览超时会返回 `TASK_PREVIEW_TIMEOUT`，可以用同一任务 ID 重试。查询超时或取消时，命令或传输继续运行。Bash 查询成功后，返回时看到的输出会标记为已读，后续的新输出会让任务重新出现在 `ssh_task_list` 中；传输只在终态结果返回后标记为已读。
 
 `wait_seconds: -1` 会保持这次查询，等任务结束后返回结果。客户端的调用超时和空闲超时仍然适用。两小时的设置见[安装说明](../skills/neverssh/references/installation.md#register-the-mcp-server)。
 
@@ -478,23 +478,45 @@ stdout:
 All tests passed.
 ```
 
+#### 请求：查询传输
+
+```json
+{
+  "task_id": "task_a1b2c3d4",
+  "wait_seconds": 0
+}
+```
+
+#### 返回：传输中
+
+```text
+Task: task_a1b2c3d4 (transferring)
+Type: download
+Local: /Users/me/transfer/model.bin
+Remote: /srv/app/model.bin
+Progress (approximate): 1.00 GiB (1073741824 bytes) / 2.00 GiB (2147483648 bytes) (50.0%)
+Use ssh_task_output with this task_id to query or wait for completion.
+```
+
+传输进度以当前阶段为单位：本地快照和哈希计算按已处理字节报告；SFTP 阶段按需采样暂存文件大小，最多另等 1 秒。该值可能受并行写入影响，只是近似进度；采样失败不影响任务。上传的远端校验与原子提交在同一次 worker 请求中完成，状态显示 `verifying and committing`，不虚构细粒度进度。只有确认提交后才显示 `completed`，附原有上传或下载结果和 SHA-256。
+
 任务标为已读后，仍可用原响应中的 `task_id` 回查状态、退出码和输出预览。未读任务的 ID 也可从 `ssh_task_list` 找回。需要预览以外的内容时，按响应中的 `Log:` 路径读取远端日志，例如用 `ssh_bash` 执行 `tail` 或 `sed`。远端日志位于 `~/.neverssh/sessions/<connection_id>/<task_id>.log`。
 
-连接关闭后，原任务 ID 仍可查询本 MCP 已保留的任务结果，不能据此运行新命令。本地任务表最多 256 项。启动新任务或查询任务列表时移除结束已满 14 天的记录，容量紧张时按启动顺序移除已结束记录。活动任务不按年龄移除；本地记录清理不删除远端日志。
+连接关闭后，原任务 ID 仍可查询本 MCP 已保留的任务结果，不能据此运行新命令。Bash 和传输任务各保留最多 256 项。启动同类新任务或查询任务列表时移除结束已满 14 天的记录，容量紧张时按启动顺序移除已结束记录。活动任务不按年龄移除；本地记录清理不删除远端日志。
 
 ## ssh_task_stop
 
-停止任务及其管理范围内的普通子进程。发送 SIGTERM，2 秒后仍未收尾则升级 SIGKILL。只有确认任务通道结束才报告已停止；否则显示停止已请求，结束尚未确认。
+停止 Bash 任务及其管理范围内的普通子进程，或取消传输。Bash 发送 SIGTERM，2 秒后仍未收尾则升级 SIGKILL。传输取消本地暂存、SFTP 进程及远端校验，并尝试清理暂存文件。停止请求最多等待约 4 秒；若仍在收尾，返回 `stopping`（或 Bash 的停止尚未确认提示），使用同一 ID 继续查询。
 
 ### 参数
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `task_id` | string | 是 | 无 | ssh_bash 返回的 task_ 加 8 位十六进制任务 ID。 |
+| `task_id` | string | 是 | 无 | ssh_bash、ssh_upload 或 ssh_download 返回的 task_ 加 8 位十六进制任务 ID。 |
 
 ### 返回
 
-使用任务报告格式，并保留日志。重复停止已结束的任务返回原退出码和原因，不改写为取消。
+使用对应的任务报告格式；Bash 保留日志。重复停止已结束的任务返回原结果，不改写为取消。若上传提交已发出但结果无法确认，状态为 `unknown`，必须先检查目标再决定是否重试。
 
 #### 请求
 
@@ -518,7 +540,7 @@ ready
 
 ## ssh_task_list
 
-列出有未读输出的任务。前台命令已结束且 `ssh_bash` 完整返回结果时，任务标为已读，包括没有匹配项的搜索和完整返回的报错。如果返回时命令仍在运行、输出被截断或日志不完整，任务会留在列表中供后续查看。
+列出有未读输出的 Bash 任务和活动或尚未读取最终结果的传输任务。前台命令已结束且 `ssh_bash` 完整返回结果时，任务标为已读，包括没有匹配项的搜索和完整返回的报错。如果返回时命令仍在运行、输出被截断或日志不完整，任务会留在列表中供后续查看。
 
 ### 参数
 
@@ -528,14 +550,15 @@ ready
 
 ### 返回
 
-每行一个任务，格式为 `task_id  状态  connection_id  远端日志路径`：
+每行一个任务。Bash 显示 `task_id  状态  connection_id  远端日志路径`，传输显示 `task_id  状态  connection_id  upload/download  远端路径`：
 
 ```text
 task_b8e3a160  running  7a2c9d4f  /home/developer/.neverssh/sessions/7a2c9d4f/task_b8e3a160.log
+task_a1b2c3d4  transferring  7a2c9d4f  download  /srv/app/model.bin
 task_c2f091ab  completed  7a2c9d4f  /home/developer/.neverssh/sessions/7a2c9d4f/task_c2f091ab.log
 ```
 
-没有未读任务时返回 `No tasks.`。活动任务排在前面，已结束任务按结束时间从新到旧排列。调用 `ssh_task_output` 查询后，当前输出标为已读。任务随后产生新输出时，会再次出现。
+没有符合条件的任务时返回 `No tasks.`。活动任务排在前面，已结束任务按结束时间从新到旧排列。Bash 查询后当前输出标为已读，随后产生新输出时会再次出现。活动传输始终可发现；终态在初始调用或查询完整返回后移出列表，仍可按 ID 回查。
 
 ### 示例
 
@@ -749,12 +772,15 @@ The file /srv/app/notes.txt has been updated successfully.
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
 | `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `cwd` | string | 否 | 无 | 远端工作目录；默认使用工作区根目录或连接的远端 HOME。最长 4096 个字符。 |
+| `wait_seconds` | number | 否 | `120` | 前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。取值 0～600。 |
 | `localPath` | string | 是 | 无 | 本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。最长 4096 个字符。 |
 | `remotePath` | string | 是 | 无 | 目标远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。最长 4096 个字符。 |
 | `overwrite` | boolean | 否 | `false` | 显式允许覆盖已存在的远端文件。 |
 | `expectedSha256` | string | 否 | 无 | 期望的远端文件 SHA-256，小写十六进制；用于冲突检查。 |
 
 ### 返回
+
+在等待时间内完成，返回原有成功文本；`wait_seconds=0` 或等待到期则返回任务报告和 ID。工作区规则确认在创建任务之前完成。
 
 ```text
 Uploaded /Users/me/transfer/logo.png to /srv/app/assets/logo.png (2048 bytes).
@@ -782,11 +808,11 @@ SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
 ### 行为和失败情况
 
-每次调用通过 `localPath` 指定运行 MCP 服务的本机上的绝对路径，无需预先配置传输目录。省略 `localTransferRoots` 或设置为 `[]` 时不限制本地目录；只有非空列表才要求本地真实路径位于其中一个配置目录内，符号链接不能逃离该范围。`workspace_id` 和 `cwd` 只影响远端路径，不用于解析 `localPath`。本地源必须是普通文件，且不超过 `maxFileBytes`（默认 4 MiB，可配置到 8 MiB）。
+每次调用通过 `localPath` 指定运行 MCP 服务的本机上的绝对路径，无需预先配置传输目录。省略 `localTransferRoots` 或设置为 `[]` 时不限制本地目录；只有非空列表才要求本地真实路径位于其中一个配置目录内，符号链接不能逃离该范围。`workspace_id` 和 `cwd` 只影响远端路径，不用于解析 `localPath`。本地源必须是普通文件，且不超过独立的 `maxTransferBytes`（默认 64 GiB，单位为字节）。`maxFileBytes` 仍限制文件内容读取、写入和编辑，不限制 SFTP。
 
-上传通过 SFTP 复用当前连接的 ControlMaster；SFTP 不可用时直接返回 `SFTP_UNAVAILABLE`，不回退 worker 传输。SFTP 准备完成后会再次解析本地源路径，按非空的 `localTransferRoots` 检查范围，再通过文件描述符检查普通文件类型并读取有大小上限的内容快照。远端目标固定使用检查时解析的真实路径；最终符号链接指向尚不存在的文件时，也按该真实目标创建并保留链接。
+上传通过 SFTP 复用当前连接的 ControlMaster；SFTP 不可用时直接返回 `SFTP_UNAVAILABLE`，不回退 worker 传输。SFTP 准备完成后会再次解析本地源路径，按非空的 `localTransferRoots` 检查范围，再通过文件描述符检查普通文件类型并按块读取有大小上限的内容快照。需要本机临时目录和远端目标目录各有足够的暂存空间；文件内容不进入 MCP 响应，哈希计算不保留整个文件。远端目标固定使用检查时解析的真实路径；最终符号链接指向尚不存在的文件时，也按该真实目标创建并保留链接。
 
-先通过 SFTP 写同目录的短名称临时文件，再由 worker 校验并提交；父目录自动创建。已有远端文件需要 `expectedSha256` 或 `overwrite=true`，覆盖也不能替换目录或 FIFO 等特殊文件。暂存文件必须是普通文件，不能是符号链接；提交时校验 sha256 并重新校验 `expectedSha256`。未允许覆盖时以原子的创建操作提交，拒绝覆盖上传期间出现的文件。同一 worker 对同一文件的文本写入、编辑和上传提交会串行执行，哈希校验不构成跨进程事务锁。SFTP 上传不保证保留远端原文件的 mode 和所有者；成功后记录新版本，可在同一连接下用 `ssh_edit_file` 继续编辑文本内容。
+先通过 SFTP 写同目录的短名称临时文件，再由 worker 校验并提交；父目录自动创建。已有远端文件需要 `expectedSha256` 或 `overwrite=true`，覆盖也不能替换目录或 FIFO 等特殊文件。暂存文件必须是普通文件，不能是符号链接；提交时按 `maxTransferBytes` 分块校验 sha256 并重新校验 `expectedSha256`。未允许覆盖时以原子的创建操作提交，拒绝覆盖上传期间出现的文件。同一 worker 对同一文件的文本写入、编辑和上传提交会串行执行，哈希校验不构成跨进程事务锁。SFTP 上传不保证保留远端原文件的 mode 和所有者；成功后记录新版本，符合 `maxFileBytes` 限制的文本可在同一连接下继续编辑。
 
 ## ssh_download
 
@@ -800,11 +826,14 @@ SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
 | `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `cwd` | string | 否 | 无 | 远端工作目录；默认使用工作区根目录或连接的远端 HOME。最长 4096 个字符。 |
+| `wait_seconds` | number | 否 | `120` | 前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。取值 0～600。 |
 | `remotePath` | string | 是 | 无 | 要下载的远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。最长 4096 个字符。 |
 | `localPath` | string | 是 | 无 | 本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。最长 4096 个字符。 |
 | `overwrite` | boolean | 否 | `false` | 显式允许覆盖已存在的本地文件。 |
 
 ### 返回
+
+与上传相同，等待时间内完成则直接返回结果，否则返回后台任务 ID。
 
 ```text
 Downloaded /srv/app/build/app.tar.gz to /Users/me/transfer/app.tar.gz (4096 bytes).
@@ -830,15 +859,38 @@ Downloaded /srv/app/build/app.tar.gz to /Users/me/transfer/app.tar.gz (4096 byte
 SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 ```
 
+#### 请求：后台下载
+
+```json
+{
+  "connection_id": "7a2c9d4f",
+  "remotePath": "/srv/app/model.bin",
+  "localPath": "/Users/me/transfer/model.bin",
+  "wait_seconds": 0
+}
+```
+
+#### 返回：任务已接收
+
+```text
+Task: task_a1b2c3d4 (preparing)
+Type: download
+Local: /Users/me/transfer/model.bin
+Remote: /srv/app/model.bin
+Use ssh_task_output with this task_id to query or wait for completion.
+```
+
 ### 行为和失败情况
 
 每次调用通过 `localPath` 指定运行 MCP 服务的本机上的绝对路径，无需预先配置传输目录。省略 `localTransferRoots` 或设置为 `[]` 时不限制本地目录；只有非空列表才要求本地真实路径位于其中一个配置目录内。`workspace_id` 和 `cwd` 只影响远端路径，不用于解析 `localPath`。缺失的本地父目录会自动创建；配置目录限制时，创建前会解析最深的已存在祖先，符号链接不能逃出该范围。目标是符号链接、非常规文件或已存在且未设置 `overwrite=true` 时拒绝写入。
 
-远端文件必须是普通文件且不超过 `maxFileBytes`；先用 worker `stat` 检查存在性和大小，并固定真实目标，再通过 SFTP 下载。本地接收内容始终位于同父目录下的 0700 私有临时目录中。传输后按文件描述符复查类型与大小，以有上限的读取计算实际收到内容的 sha256，并将文件权限设为 0600 后原子提交。源文件在检查后增长超限时拒绝提交；失败时保留原目标并清理临时目录。SFTP 不可用时直接返回 `SFTP_UNAVAILABLE`，不回退 worker 传输。
+远端文件必须是普通文件且不超过 `maxTransferBytes`（默认 64 GiB，单位为字节）；先用 worker `stat` 检查存在性和大小，并固定真实目标，再通过 SFTP 下载。本地接收内容始终位于同父目录下的 0700 私有临时目录中。传输后按文件描述符复查类型与大小，以有上限的分块读取计算实际收到内容的 sha256，并将文件权限设为 0600 后原子提交。源文件在检查后增长超限时拒绝提交；失败时保留原目标并清理临时目录。SFTP 不可用时直接返回 `SFTP_UNAVAILABLE`，不回退 worker 传输。
 
 提交前会再次校验本地目标路径，按非空的 `localTransferRoots` 检查范围，并在最后一次路径检查后复核取消状态。已取消的调用在入口就退出，不创建下载目录。并发禁止覆盖的下载以原子创建保证只有一个成功；`overwrite=true` 才允许替换已有普通文件。
 
-共享的 SFTP 可用性探测独立处理每个调用者的取消。传输取消或超时后，工具会停止并回收 SFTP 进程组再返回；连接关闭也等待其活动传输收尾。连接已经丢失或清理请求失败时，远端上传暂存文件的清理可能无法确认，应检查实际远端状态，避免直接重传。
+实际 SFTP 上传、下载及涉及文件哈希的远端上传请求，每一阶段各受 `transferTimeoutSeconds` 限制（默认 3600 秒，可配置为 1～86400 秒），与前台 `wait_seconds` 独立。上传、下载均默认等待 120 秒，最多 600 秒；到期或设置 0 时返回任务 ID，原传输继续。用 `ssh_task_output` 查询，或设置 `wait_seconds=-1` 等待最终结果；客户端超时只需覆盖每次预期的等待。如果初始调用在交付 ID 前被取消，工具请求停止该任务；后续查询的取消不影响任务。依赖目标文件的下一步必须等到确认成功。
+
+每条连接最多 2 个活动传输，同一 MCP 实例最多 8 个，达到上限时返回 `TASK_LIMIT_REACHED` 而不排队。任务属于当前 MCP 实例，连接关闭或服务退出时取消，不自动重连、重传或跨重启恢复。正常关闭连接会先给活动传输最多 15 秒收尾，再关闭 SSH。SFTP 可用性探测和清理仍有独立的短超时。取消或超时时停止并回收 SFTP 进程组，远端上传校验也会在分块读取间检查取消状态。连接已经丢失或清理请求失败时，远端上传暂存文件的清理可能无法确认，任务报告会提示检查远端目录。
 
 ## 文件和传输错误
 
@@ -860,7 +912,8 @@ SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 | `OPERATION_CANCELLED` / `OPERATION_INTERRUPTED` | 调用被取消，或远端操作超时 | 写入结果可能未知，先检查目标再重试。 |
 | `SFTP_UNAVAILABLE` | 本地 `sftp` 或远端 SFTP 子系统不可用 | 安装 OpenSSH `sftp` 客户端，或在远端启用 SFTP 子系统。 |
 | `SFTP_FAILED` | SFTP 传输或批处理命令失败 | 检查远端路径、权限和 SFTP 配置。 |
-| `SFTP_TIMEOUT` | SFTP 传输超过 120 秒 | 检查网络和目标文件大小。 |
+| `SFTP_TIMEOUT` | SFTP 传输达到时间上限（实际文件传输默认 3600 秒；探测与清理另有短超时） | 检查网络，必要时调整 `transferTimeoutSeconds` 和客户端调用超时。 |
+| `TASK_LIMIT_REACHED` | 活动传输达到连接或本实例上限，或传输任务记录已满 | 用 `ssh_task_list` 查看任务，等待或停止已有任务。 |
 
 参数校验失败由 MCP SDK 报告，具体错误文本由 SDK 决定；写入类操作在断线或取消后不要自动重放。
 

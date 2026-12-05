@@ -23,13 +23,15 @@ const SFTP_STOP_TIMEOUT_MS = 2_000;
 
 type Connection = ResolvedTarget & {
   id: string;
-  state: "ready" | "lost" | "closing" | "closed";
+  state: "ready" | "draining" | "lost" | "closing" | "closed";
   socket: string;
   master: ChildProcess;
   worker: WorkerClient;
   waitBudget: WaitBudget;
   cleanup: CleanupStatus;
-  sftpLifetime: AbortController;
+  transferCleanupUnconfirmed: boolean;
+  admission: AbortController;
+  lifetime: AbortController;
   sftpRequests: Set<Promise<void>>;
   sftpProbe?: SharedOperation<void> | true;
   closing?: Promise<void>;
@@ -66,16 +68,25 @@ export class SshTransport {
     return !this.closed && this.connections.get(id)?.state === "ready";
   }
 
-  /** Require an existing ready handle; an operation never reconnects implicitly. */
-  private ready(id: string): Connection {
+  /** Only internal staging cleanup can use a draining connection. */
+  private ready(id: string, allowDraining = false): Connection {
     const connection = this.get(id);
     if (this.closed) {
       throw new ToolError("CONNECTION_LOST", "SSH transport is shutting down");
     }
-    if (connection.state !== "ready") {
+    if (connection.state !== "ready" && !(allowDraining && connection.state === "draining")) {
       throw new ToolError("CONNECTION_LOST", `Connection is ${connection.state}; call ssh_connect to obtain a ready handle`);
     }
     return connection;
+  }
+
+  /** Retire admission/reuse immediately, but preserve SSH for owned transfer cleanup. */
+  beginDrain(id: string): void {
+    const connection = this.get(id);
+    if (connection.state !== "ready") return;
+    connection.state = "draining";
+    if (this.reusable.get(connection.key) === connection) this.reusable.delete(connection.key);
+    connection.admission.abort(new ToolError("OPERATION_CANCELLED", "Connection is closing"));
   }
 
   /** Give each caller its own total deadline, including configuration resolution and shared startup. */
@@ -159,7 +170,9 @@ export class SshTransport {
         ...resolved, id, socket, master, worker, waitBudget,
         state: "ready",
         cleanup: "unconfirmed",
-        sftpLifetime: new AbortController(),
+        transferCleanupUnconfirmed: false,
+        admission: new AbortController(),
+        lifetime: new AbortController(),
         sftpRequests: new Set(),
       };
       master.once("exit", () => this.lost(connection, "SSH transport disconnected"));
@@ -217,9 +230,9 @@ export class SshTransport {
     }
   }
 
-  /** Stop owned SFTP processes and retire reuse without displacing a newer connection. */
+  /** Stop owned transfer work and retire reuse without displacing a newer connection. */
   private retire(connection: Connection): void {
-    connection.sftpLifetime.abort(new ToolError("CONNECTION_LOST", `Connection is ${connection.state}; SFTP stopped`));
+    connection.lifetime.abort(new ToolError("CONNECTION_LOST", `Connection is ${connection.state}`));
     delete connection.sftpProbe;
     if (this.reusable.get(connection.key) === connection) this.reusable.delete(connection.key);
   }
@@ -237,19 +250,34 @@ export class SshTransport {
 
   /** Open a request within an existing connection; worker admission handles concurrent shutdown. */
   async open(id: string, operation: string, args: RemoteResult, cwd?: string, signal?: AbortSignal): Promise<RemoteChannel> {
-    const { worker } = this.ready(id);
-    return worker.open(operation, args, cwd ?? worker.home, signal);
+    const connection = this.ready(id);
+    const operationSignal = this.requestSignal(connection, signal, false);
+    return connection.worker.open(operation, args, cwd ?? connection.worker.home, operationSignal);
+  }
+
+  /** Stop admitted waits and one-shot requests at drain; only cleanup outlives ordinary admission. */
+  private requestSignal(connection: Connection, signal: AbortSignal | undefined, allowDraining: boolean): AbortSignal | undefined {
+    if (allowDraining) return signal;
+    return signal ? AbortSignal.any([signal, connection.admission.signal]) : connection.admission.signal;
   }
 
   /** One-shot requests return one result; command callers consume their channel directly. */
-  async run(id: string, operation: string, args: RemoteResult = {}, cwd?: string, signal?: AbortSignal, timeoutMs = 30000): Promise<RemoteResult> {
-    const channel = await this.open(id, operation, args, cwd, signal);
-    return channel.collect(this.config.maxFileBytes, signal, timeoutMs);
+  async run(id: string, operation: string, args: RemoteResult = {}, cwd?: string, signal?: AbortSignal, timeoutMs = 30000,
+    allowDraining = false): Promise<RemoteResult> {
+    const connection = this.ready(id, allowDraining);
+    const operationSignal = this.requestSignal(connection, signal, allowDraining);
+    const channel = await connection.worker.open(operation, args, cwd ?? connection.worker.home, operationSignal);
+    return channel.collect(this.config.maxFileBytes, operationSignal, timeoutMs);
   }
 
   /** Return the default directory captured during the worker handshake. */
   cwd(id: string): string {
     return this.get(id).worker.home;
+  }
+
+  /** Background transfers also observe connection loss during local staging or verification. */
+  connectionSignal(id: string): AbortSignal {
+    return this.ready(id).lifetime.signal;
   }
 
   /** Share subsystem discovery while each caller cancels only its own wait. */
@@ -283,9 +311,10 @@ export class SshTransport {
   }
 
   /** Run a batch of SFTP commands over the existing ControlMaster instead of the worker protocol. */
-  async sftp(id: string, commands: string[], signal?: AbortSignal, timeoutMs = 120000): Promise<void> {
-    const connection = this.ready(id);
-    const combined = AbortSignal.any([this.lifetime.signal, connection.sftpLifetime.signal, ...(signal ? [signal] : [])]);
+  async sftp(id: string, commands: string[], signal?: AbortSignal, timeoutMs = 120000, allowDraining = false): Promise<void> {
+    const connection = this.ready(id, allowDraining);
+    const operationSignal = this.requestSignal(connection, signal, allowDraining);
+    const combined = AbortSignal.any([this.lifetime.signal, connection.lifetime.signal, ...(operationSignal ? [operationSignal] : [])]);
     checkAbort(combined);
     const child = spawn("sftp", [
       ...sftpOptions(this.config, connection.target, connection.socket, connection.supportedOptions),
@@ -359,10 +388,20 @@ export class SshTransport {
   }
 
   /** Close a connection and cancel its active work, sharing cleanup with repeated callers. */
-  async closeConnection(id: string): Promise<RemoteResult> {
+  async closeConnection(id: string, transferCleanupConfirmed = true): Promise<RemoteResult> {
     const connection = this.get(id);
+    if (!transferCleanupConfirmed) this.markTransferCleanupUnconfirmed(id);
     await this.beginClose(connection, CLOSE_TIMEOUT_MS);
     return { connection_id: id, remote_cleanup: connection.cleanup };
+  }
+
+  /** Retain cleanup uncertainty for the connection even after the task result is evicted. */
+  markTransferCleanupUnconfirmed(id: string): void {
+    const connection = this.connections.get(id);
+    if (connection) {
+      connection.transferCleanupUnconfirmed = true;
+      connection.cleanup = "unconfirmed";
+    }
   }
 
   /** Stop admission once and share the cleanup operation with explicit close and process shutdown. */
@@ -378,7 +417,8 @@ export class SshTransport {
   /** Release local resources even when the peer cannot confirm its own cleanup. */
   private async finishConnection(connection: Connection, timeout: number): Promise<void> {
     try {
-      connection.cleanup = await connection.worker.shutdown(timeout);
+      const cleanup = await connection.worker.shutdown(timeout);
+      connection.cleanup = connection.transferCleanupUnconfirmed ? "unconfirmed" : cleanup;
     } finally {
       await Promise.allSettled([...connection.sftpRequests]);
       connection.worker.disconnect("Connection closed");

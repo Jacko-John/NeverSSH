@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, readdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -741,6 +741,31 @@ describe("binary transfer boundary", () => {
     await call("ssh_download", { connection_id: dev, remotePath: "binary", localPath: destination }, true);
     expect(await readFile(destination)).toEqual(data);
   });
+
+  test("transfers a file larger than the maximum MCP file-content budget", async () => {
+    const data = randomBytes(16 * 1024 * 1024 + 1);
+    const localPath = join(fixture.transfers, "large-source.bin");
+    const remotePath = join(fixture.workspace, "transfer", "large.bin");
+    const destination = join(fixture.transfers, "large-download.bin");
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    await writeFile(localPath, data);
+
+    const uploading = taskScope(await call("ssh_upload", { connection_id: dev, localPath, remotePath, wait_seconds: 0 }));
+    const uploaded = await call("ssh_task_output", { ...uploading, wait_seconds: -1 });
+    expect(uploaded).toContain("(completed)");
+    expect(uploaded).toContain(`Uploaded ${localPath} to ${remotePath} (${data.length} bytes).\nSHA-256: ${sha256}`);
+    const downloading = taskScope(await call("ssh_download", { connection_id: dev, remotePath, localPath: destination, wait_seconds: 0 }));
+    const downloaded = await call("ssh_task_output", { ...downloading, wait_seconds: -1 });
+    expect(downloaded).toContain("(completed)");
+    expect(downloaded).toContain(`Downloaded ${remotePath} to ${destination} (${data.length} bytes).\nSHA-256: ${sha256}`);
+    expect(createHash("sha256").update(await readFile(destination)).digest("hex")).toBe(sha256);
+    expect(await call("ssh_read_file", { connection_id: dev, file_path: remotePath }, true)).toContain("maxFileBytes");
+
+    // Revision-based overwrites also hash the large existing destination within the transfer budget.
+    await writeFile(localPath, "replacement");
+    await call("ssh_upload", { connection_id: dev, localPath, remotePath, expectedSha256: sha256 });
+    expect(await readFile(remotePath, "utf8")).toBe("replacement");
+  }, 60000);
 
   test("SFTP transfers paths containing spaces and glob characters", async () => {
     const data = Buffer.from(Array.from({ length: 128 }, (_, value) => value));

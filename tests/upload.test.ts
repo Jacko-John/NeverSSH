@@ -56,6 +56,40 @@ test("a multi-chunk upload commits the exact bytes hashed before remote prefligh
   } finally { hook.mockRestore(); }
 });
 
+test("transfer limits and long-operation timeouts apply independently of MCP file reads", async () => {
+  const limit = 2048;
+  const seconds = 15;
+  const limited = new SshTransport({ ...fixture.config, maxFileBytes: 1024,
+    maxTransferBytes: limit, transferTimeoutSeconds: seconds });
+  const localPath = join(fixture.transfers, "bounded-upload-source");
+  const remotePath = join(fixture.workspace, "bounded-upload-destination");
+  const destination = join(fixture.transfers, "bounded-upload-download");
+  const data = randomBytes(limit);
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  try {
+    const id = (await limited.connect({ host: "fixture" })).connection_id as string;
+    await limited.prepareSftp(id);
+    const sftp = spyOn(limited, "sftp");
+    const run = spyOn(limited, "run");
+    const args = { localPath, remotePath, overwrite: false };
+    await writeFile(localPath, data);
+    expect((await upload(limited, id, args)).sha256).toBe(sha256);
+    await upload(limited, id, { ...args, expectedSha256: sha256 });
+    await download(limited, id, { remotePath, localPath: destination, overwrite: false });
+    expect(await readFile(destination)).toEqual(data);
+    expect(sftp.mock.calls.map(call => call[3])).toEqual(Array(3).fill(seconds * 1000));
+    expect(run.mock.calls.filter(call => call[1] === "commit_upload" ||
+      (call[1] === "prepare_upload" && call[2]?.checkRevision)).map(call => call[5]))
+      .toEqual(Array(3).fill(seconds * 1000));
+
+    sftp.mockClear();
+    await writeFile(localPath, Buffer.alloc(limit + 1));
+    await expect(upload(limited, id, { ...args, overwrite: true })).rejects.toThrow("maxTransferBytes");
+    expect(sftp).not.toHaveBeenCalled();
+    expect(await readFile(remotePath)).toEqual(data);
+  } finally { await limited.close(); }
+}, 20000);
+
 test("upload checks the destination in one request and only sends accepted bytes", async () => {
   const localPath = join(fixture.transfers, "checked-source");
   const remotePath = join(fixture.workspace, "checked-target");

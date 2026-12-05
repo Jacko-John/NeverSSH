@@ -2,6 +2,12 @@
 
 NeverSSH 不安装远端服务。远端 Python 源码由本地包提供，首次连接写入内容寻址的构建缓存，后续连接复用。
 
+## 0.10.0 客户端升级
+
+上传与下载默认最多前台等待 120 秒，`wait_seconds` 可设为 0～600 秒。等待到期返回 `task_id`，同一传输在后台继续。原来等待完成的调用方必须识别任务报告，并通过 `ssh_task_output` 确认传输完成后再使用目标文件。无需新增 MCP 工具；原任务列表、查询和停止接口均支持传输。
+
+文件传输改用独立的 `maxTransferBytes`（默认 64 GiB），实际传输及远端上传校验使用 `transferTimeoutSeconds`（每阶段默认 3600 秒）。旧配置中的 `maxFileBytes` 保持原来的内容读写限制，不再限制 SFTP；需要保留旧传输大小上限时，请显式配置 `maxTransferBytes`。配置版本保持 1。
+
 ## 0.9.0 客户端升级
 
 调用 `ssh_task_output` 时，可以用 `wait_seconds: -1` 在同一次查询中等到任务结束。为已有的 NeverSSH 注册项设置两小时的工具调用超时。具体设置见[安装说明](../skills/neverssh/references/installation.md#register-the-mcp-server)。
@@ -60,7 +66,7 @@ skill 默认只从工作区根目录的 `.agents/skills`、`.claude/skills` 发�
 
 | 维度 | 当前值 | 兼容规则 |
 | --- | --- | --- |
-| MCP 服务版本 | `0.9.1` | `0.x` 阶段不兼容接口调整升 minor；`1.0` 起按 semver 升 major |
+| MCP 服务版本 | `0.10.0` | `0.x` 阶段不兼容接口调整升 minor；`1.0` 起按 semver 升 major |
 | worker 协议 | `4` | JSON 行支持条件读取、文本分片和按需命令预览。协议不匹配时返回 `PROTOCOL_INCOMPATIBLE` |
 | 构建 ID | 源码内容哈希 | 本地与远端必须完全一致；不匹配返回 `BUILD_MISMATCH` |
 | 最低 Python | `3.8` | 在加载任何源码前检查；过旧返回 `RUNTIME_UNSUPPORTED` |

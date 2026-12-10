@@ -245,7 +245,7 @@ test("connection, file, and transfer return examples match their text formatters
 test("workspace and skill return examples match their typed text formatters", async () => {
   const source = await Bun.file(new URL("../docs/interfaces.md", import.meta.url)).text();
   const base: WorkspaceContext = {
-    workspace_id: "ws_b8e3a160", connection_id: "7a2c9d4f", root: "/srv/app", paths: ["/srv/app"],
+    workspace_id: "ws_b8e3a160", connection_id: "7a2c9d4f", execution: "remote", root: "/srv/app", paths: ["/srv/app"],
     instructions: [], rule_scopes: ["/srv/app"], skills: [], project_files: [], git: null, warnings: [],
   };
   const examples = {

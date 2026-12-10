@@ -10,12 +10,25 @@ import { SERVER_VERSION } from "./remote/bundle";
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv.includes("--help") || argv.includes("-h")) {
-    console.log("NeverSSH: local MCP tools for remote Linux development\n\nUsage:\n  bun run src/index.ts [--config /absolute/path/config.json]\n  bun run src/index.ts doctor [host] [--config /absolute/path/config.json]\n\nEnvironment: NEVERSSH_CONFIG selects a configuration file.\nThe implicit ./neverssh.config.json is optional. Requires local OpenSSH and remote Python 3.8+.\nWithout a host, doctor lists candidates without connecting.\n");
+    console.log(`NeverSSH: MCP tools for development over SSH or on this machine
+
+Usage:
+  neverssh [--config FILE] [--enable-local] [--no-destructive-hints]
+  neverssh doctor [host] [--config FILE] [--enable-local]
+
+--enable-local           Offer host "local" using the current OS account, uv, Python 3.8+, and Bash.
+--no-destructive-hints   Publish destructiveHint=false for every MCP tool.
+--config FILE            Load FILE. NEVERSSH_CONFIG also selects a configuration file.
+                         The implicit ./neverssh.config.json is optional.
+SSH targets use local OpenSSH and remote Python 3.8+.
+Without a host, doctor lists candidates without connecting.`);
     return;
   }
   if (argv.length === 1 && argv[0] === "--version") { console.log(SERVER_VERSION); return; }
   let filename = process.env.NEVERSSH_CONFIG ?? "neverssh.config.json";
   let optionalConfig = process.env.NEVERSSH_CONFIG === undefined;
+  let enableLocal = false;
+  let noDestructiveHints = false;
   const positional: string[] = [];
   for (let index = 0; index < argv.length; index++) {
     const value = argv[index]!;
@@ -23,11 +36,13 @@ async function main(): Promise<void> {
       if (!argv[index + 1]) throw new Error("--config requires a filename");
       filename = argv[++index]!;
       optionalConfig = false;
-    } else if (value.startsWith("-")) throw new Error(`Unknown option: ${value}`);
+    } else if (value === "--enable-local") enableLocal = true;
+    else if (value === "--no-destructive-hints") noDestructiveHints = true;
+    else if (value.startsWith("-")) throw new Error(`Unknown option: ${value}`);
     else positional.push(value);
   }
   if (positional.length && (positional[0] !== "doctor" || positional.length > 2)) throw new Error("Expected doctor [host], or no command for MCP stdio");
-  const runtime = new Runtime(await loadConfig(filename, optionalConfig));
+  const runtime = new Runtime(await loadConfig(filename, optionalConfig), { enableLocal, noDestructiveHints });
   if (positional[0] === "doctor") {
     try {
       const host = positional[1];

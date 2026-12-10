@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { hostField, targetAllowed, type Config } from "../config";
 import { ToolError } from "../errors";
 import { resolveTarget } from "./openssh";
+import { LOCAL_HOST } from "./local";
 
 /** Tokenize configuration words with quoted values, comments, escapes, and keyword=value syntax. */
 function words(line: string): string[] {
@@ -71,11 +72,15 @@ export async function configuredHosts(config: Config): Promise<string[]> {
 }
 
 export class Discovery {
-  constructor(private readonly config: Config) {}
+  constructor(private readonly config: Config, private readonly enableLocal = false) {}
 
   /** Return all enumerable candidates allowed by the same endpoint policy as direct connections. */
   async discover(signal?: AbortSignal): Promise<{ servers: { host: string }[] }> {
     const hosts = await configuredHosts(this.config);
+    if (this.enableLocal && !hosts.includes(LOCAL_HOST)) {
+      hosts.push(LOCAL_HOST);
+      hosts.sort();
+    }
     // Unrestricted discovery only reads configuration; it does not resolve or connect to hosts.
     if (this.config.access.allow === undefined && !this.config.access.deny.length) {
       return { servers: hosts.map((host) => ({ host })) };
@@ -87,7 +92,7 @@ export class Discovery {
     await Promise.all(Array.from({ length: Math.min(4, hosts.length) }, async () => {
       while (next < hosts.length) {
         const target = { host: hosts[next++]! };
-        const { endpoint } = await resolveTarget(this.config, target, signal);
+        const { endpoint } = await resolveTarget(this.config, target, signal, this.enableLocal);
         if (targetAllowed(this.config, target, endpoint)) servers.push(target);
       }
     }));

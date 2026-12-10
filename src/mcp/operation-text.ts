@@ -21,12 +21,15 @@ export function connectText(value: RemoteResult): string {
 export function sessionsText(value: RemoteResult): string {
   const sessions = items(value.sessions);
   if (!sessions.length) return "No active connections.";
-  return sessions.map((session) =>
-    `${text(session.connection_id)}  ${text(session.user)}@${text(session.host)}:${count(session.port)}`).join("\n");
+  return sessions.map((session) => {
+    const address = `${text(session.user)}@${text(session.host)}`;
+    const destination = session.port === null ? `${address} (local process)` : `${address}:${count(session.port)}`;
+    return `${text(session.connection_id)}  ${destination}`;
+  }).join("\n");
 }
 
-export function closeText(value: RemoteResult): string {
-  return `Closed ${text(value.connection_id)} (remote cleanup ${text(value.remote_cleanup)}).`;
+export function closeText(value: RemoteResult, execution: "local" | "remote" = "remote"): string {
+  return `Closed ${text(value.connection_id)} (${execution} cleanup ${text(value.remote_cleanup)}).`;
 }
 
 export function readText(value: RemoteResult): string {

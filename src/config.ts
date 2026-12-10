@@ -50,7 +50,7 @@ export const configSchema = z.strictObject({
 
 export type Config = z.infer<typeof configSchema>;
 export type SshTarget = { host: string; user?: string; port?: number };
-export type Endpoint = { host: string; user: string; port: number };
+export type Endpoint = { host: string; user: string; port: number | null };
 
 /** Resolves config-relative local paths and verifies transfer roots without opening SSH connections. */
 export async function loadConfig(filename = "neverssh.config.json", optional = false): Promise<Config> {

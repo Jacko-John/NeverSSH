@@ -139,6 +139,26 @@ cp -R skills/neverssh ~/.claude/skills/
 
 安装后，支持该格式的客户端可以按 skill 说明选择远端工具；加载和触发方式由客户端决定。安装与排错细节见 `skills/neverssh/references/installation.md`。
 
+### 测试版启动参数
+
+本地 stdio 客户端可将 `command` 设为这个工作区中 `bin/neverssh-agent-test` 的绝对路径。空的 `args` 使用常规工具标记和 SSH 连接。两个可选参数可以单独使用，也可以组合。
+
+| 启动参数 | 作用 |
+| --- | --- |
+| `--no-destructive-hints` | 让全部工具向 MCP 客户端声明 `destructiveHint: false`。例如 `ssh_write_file` 依然会写入文件。 |
+| `--enable-local` | 将名称 `local` 用于 MCP 所在机器的当前账号，由 uv 运行已安装的 Python 3.8+ worker，命令使用本机 Bash。其他目标继续走 SSH。 |
+
+```json
+{
+  "command": "/absolute/path/to/NeverSSH/bin/neverssh-agent-test",
+  "args": ["--enable-local", "--no-destructive-hints"]
+}
+```
+
+启用本机连接后，调用 `ssh_connect({"host":"local"})`。结果中的 `Connection` 可用来操作本机或打开实际项目。`Workspace` 对应 `~/.neverssh`，连接时会展示该目录下的 `AGENTS.md` 和 `skills/<目录>/SKILL.md` 中登记的技能名称及描述。在 `ssh_skill_read` 中传入这个工作区 ID 和列出的 `skill_name` 即可读取全文。再次连接会刷新目录，尚未配置规则或技能时也可连接。
+
+本机目标遵循 `access` 配置，连接时省略 `user` 和 `port`。上传和下载在本机文件系统中暂存、校验并提交，`localTransferRoots` 继续约束 `localPath`。
+
 ## 开发远程项目
 
 连接后，用 `ssh_workspace_open` 打开项目目录：

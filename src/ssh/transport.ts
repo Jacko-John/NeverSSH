@@ -1,12 +1,14 @@
-/** Manage connection identities, shared startup, and the lifetime of owned OpenSSH processes. */
-import { spawn, type ChildProcess } from "node:child_process";
+/** Manage connection identities and the lifetime of SSH and local worker processes. */
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { connectSchema, targetAllowed, type Config, type SshTarget } from "../config";
+import { connectSchema, targetAllowed, type Config, type Endpoint, type SshTarget } from "../config";
 import type { RemoteChannel, RemoteResult } from "./request-channel";
 import { checkAbort, ToolError } from "../errors";
 import { ShortIds } from "../ids";
-import { resolveTarget, sftpOptions, sshEnvironment, sshFailure, sshOptions, type ResolvedTarget } from "./openssh";
+import { resolveTarget, sftpOptions, sshEnvironment, sshFailure, sshOptions, type ResolvedSshTarget, type ResolvedTarget } from "./openssh";
+import { startLocalWorker } from "./local";
+import { copyLocalTransfer, sftpCommand, type TransferAction } from "../files/transfer-io";
 import { WorkerClient, WORKER_BOOTSTRAP, type CleanupStatus } from "./worker-client";
 import { SharedOperation } from "./shared-operation";
 import { WaitBudget } from "./wait-queue";
@@ -14,25 +16,32 @@ import { WaitBudget } from "./wait-queue";
 export type { RemoteResult } from "./request-channel";
 
 /** Internal connection metadata for lifecycle management and the session-list formatter. */
-type ConnectionSummary = { connection_id: string; host: string; user: string; port: number };
+type ConnectionSummary = { connection_id: string; host: string; user: string; port: number | null };
 
 const MAX_CONNECTIONS = 64;
 const CLOSE_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 6_000;
 const SFTP_STOP_TIMEOUT_MS = 2_000;
 
-type Connection = ResolvedTarget & {
+type WorkerLink = { execution: "local" } | {
+  execution: "remote"; master: ChildProcess; socket: string; supportedOptions: ReadonlySet<string>;
+};
+type Connection = {
   id: string;
+  target: SshTarget;
+  endpoint: Endpoint;
+  key: string;
+  link: WorkerLink;
+  published: boolean;
+  connectingClients: number;
   state: "ready" | "draining" | "lost" | "closing" | "closed";
-  socket: string;
-  master: ChildProcess;
   worker: WorkerClient;
   waitBudget: WaitBudget;
   cleanup: CleanupStatus;
   transferCleanupUnconfirmed: boolean;
   admission: AbortController;
   lifetime: AbortController;
-  sftpRequests: Set<Promise<void>>;
+  transferRequests: Set<Promise<void>>;
   sftpProbe?: SharedOperation<void> | true;
   closing?: Promise<void>;
 };
@@ -52,7 +61,7 @@ export class SshTransport {
   private lifetime = new AbortController();
   private closed = false;
 
-  constructor(readonly config: Config) {}
+  constructor(readonly config: Config, private readonly enableLocal = false) {}
 
   /** Retain lost/closed handles for explicit cleanup and previously collected job output. */
   get(id: string): Connection {
@@ -89,8 +98,9 @@ export class SshTransport {
     connection.admission.abort(new ToolError("OPERATION_CANCELLED", "Connection is closing"));
   }
 
-  /** Give each caller its own total deadline, including configuration resolution and shared startup. */
-  async connect(target: SshTarget, timeoutSeconds = 60, signal?: AbortSignal): Promise<RemoteResult> {
+  /** Include caller-specific startup context in the deadline before exposing the handle. */
+  async connect(target: SshTarget, timeoutSeconds = 60, signal?: AbortSignal,
+    onReady?: (id: string, signal: AbortSignal) => Promise<void>): Promise<{ connection_id: string }> {
     connectSchema.parse({ ...target, timeout_seconds: timeoutSeconds });
     const timeout = timeoutSeconds * 1000;
     const controller = new AbortController();
@@ -100,23 +110,35 @@ export class SshTransport {
     const combined = AbortSignal.any([this.lifetime.signal, controller.signal, ...(signal ? [signal] : [])]);
 
     try {
-      return await this.connectTarget(target, combined);
+      const connection = await this.connectTarget(target, combined);
+      connection.connectingClients++;
+      try {
+        if (onReady) await onReady(connection.id, combined);
+        checkAbort(combined);
+        this.ready(connection.id);
+        connection.published = true;
+        return { connection_id: connection.id };
+      } finally {
+        connection.connectingClients--;
+        // A failed initial profile must not leave a hidden worker or retire another caller's handle.
+        if (!connection.published && !connection.connectingClients) await this.beginClose(connection, SHUTDOWN_TIMEOUT_MS);
+      }
     } finally {
       clearTimeout(timer);
     }
   }
 
   /** Authorize the effective destination before reusing or starting its connection. */
-  private async connectTarget(target: SshTarget, signal: AbortSignal): Promise<RemoteResult> {
+  private async connectTarget(target: SshTarget, signal: AbortSignal): Promise<Connection> {
     if (this.closed) throw new ToolError("CONNECTION_LOST", "SSH transport is closed");
     checkAbort(signal);
 
-    const resolved = await resolveTarget(this.config, target, signal);
+    const resolved = await resolveTarget(this.config, target, signal, this.enableLocal);
     if (!targetAllowed(this.config, target, resolved.endpoint)) {
       throw new ToolError("TARGET_DENIED", "Target is outside the configured SSH access policy");
     }
     const existing = this.reusable.get(resolved.key);
-    if (existing?.state === "ready") return { connection_id: existing.id };
+    if (existing?.state === "ready") return existing;
 
     const { key } = resolved;
     let startup = this.pending.get(key);
@@ -124,8 +146,7 @@ export class SshTransport {
       startup = new SharedOperation(signal => this.create(resolved, signal).finally(() => this.pending.delete(key)));
       this.pending.set(key, startup);
     }
-    const connection = await startup.wait(signal);
-    return { connection_id: connection.id };
+    return startup.wait(signal);
   }
 
   /** Evict only closed records; issued IDs remain reserved for this process's lifetime. */
@@ -142,11 +163,11 @@ export class SshTransport {
     return this.ids.next();
   }
 
-  /** Publish a handle only after its master and worker have completed startup. */
+  /** Publish a handle only after the selected worker has completed the shared handshake. */
   private async create(resolved: ResolvedTarget, signal: AbortSignal, attempt = 0): Promise<Connection> {
-    const { target, key, supportedOptions } = resolved;
+    const { target, key, endpoint } = resolved;
     const id = this.allocateId();
-    const socket = `${await this.directory}/${id}`;
+    let socket: string | undefined;
     let master: ChildProcess | undefined;
     let worker: WorkerClient | undefined;
     const abort = () => {
@@ -157,25 +178,34 @@ export class SshTransport {
 
     try {
       checkAbort(signal);
-      master = await this.startMaster(resolved, socket, signal);
-      const child = spawn("ssh", [
-        ...sshOptions(this.config, target, socket, false, supportedOptions),
-        target.host,
-        `exec python3 -I -B -u -c ${shellQuote(WORKER_BOOTSTRAP)}`,
-      ], { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment() });
+      let link: WorkerLink;
+      let child: ChildProcessWithoutNullStreams;
+      if (resolved.kind === "local") {
+        link = { execution: "local" };
+        child = startLocalWorker();
+      } else {
+        socket = `${await this.directory}/${id}`;
+        checkAbort(signal);
+        master = await this.startMaster(resolved, socket, signal);
+        link = { execution: "remote", master, socket, supportedOptions: resolved.supportedOptions };
+        child = spawn("ssh", [
+          ...sshOptions(this.config, target, socket, false, link.supportedOptions),
+          target.host, `exec python3 -I -B -u -c ${shellQuote(WORKER_BOOTSTRAP)}`,
+        ], { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment() });
+      }
 
       const waitBudget = new WaitBudget();
       worker = new WorkerClient(child, id, (diagnostic) => this.lost(connection, diagnostic), waitBudget);
       const connection: Connection = {
-        ...resolved, id, socket, master, worker, waitBudget,
-        state: "ready",
+        target, endpoint, key, id, link, worker, waitBudget,
+        state: "ready", published: false, connectingClients: 0,
         cleanup: "unconfirmed",
         transferCleanupUnconfirmed: false,
         admission: new AbortController(),
         lifetime: new AbortController(),
-        sftpRequests: new Set(),
+        transferRequests: new Set(),
       };
-      master.once("exit", () => this.lost(connection, "SSH transport disconnected"));
+      master?.once("exit", () => this.lost(connection, "SSH transport disconnected"));
       await worker.initialize(this.config, signal);
       checkAbort(signal);
       if (this.closed || connection.state !== "ready") {
@@ -187,7 +217,7 @@ export class SshTransport {
       return connection;
     } catch (error) {
       abort();
-      await rm(socket, { force: true });
+      if (socket) await rm(socket, { force: true });
       // No connection handle has been published, so an archived-ID collision can safely retry.
       if (error instanceof ToolError && error.code === "SESSION_ID_EXISTS" && attempt < 8) {
         return this.create(resolved, signal, attempt + 1);
@@ -199,7 +229,7 @@ export class SshTransport {
   }
 
   /** Wait for the private control socket, retaining bounded native SSH diagnostics on failure. */
-  private async startMaster({ target, supportedOptions }: ResolvedTarget, socket: string, signal: AbortSignal): Promise<ChildProcess> {
+  private async startMaster({ target, supportedOptions }: ResolvedSshTarget, socket: string, signal: AbortSignal): Promise<ChildProcess> {
     const child = spawn("ssh", [...sshOptions(this.config, target, socket, true, supportedOptions), target.host], {
       stdio: ["ignore", "ignore", "pipe"], env: sshEnvironment(),
     });
@@ -242,7 +272,7 @@ export class SshTransport {
     if (connection.state === "closed") return;
     if (connection.state !== "closing") {
       connection.state = "lost";
-      connection.master.kill("SIGTERM");
+      if (connection.link.execution === "remote") connection.link.master.kill("SIGTERM");
     }
     this.retire(connection);
     connection.worker.disconnect(diagnostic);
@@ -285,7 +315,7 @@ export class SshTransport {
     const connection = this.ready(id);
     checkAbort(signal);
     let probe = connection.sftpProbe;
-    if (probe === true) return;
+    if (connection.link.execution === "local" || probe === true) return;
     if (!probe || probe.controller.signal.aborted) {
       probe = new SharedOperation(signal => this.sftp(id, ["pwd"], signal).then(
         () => { if (connection.sftpProbe === probe) connection.sftpProbe = true; },
@@ -310,14 +340,37 @@ export class SshTransport {
     }
   }
 
+  /** Move staged bytes using the selected connection, with the same lifetime and deadline. */
+  async transfer(id: string, action: TransferAction, signal: AbortSignal | undefined, timeoutMs: number): Promise<void> {
+    const cleanup = action.op === "rm";
+    const connection = this.ready(id, cleanup);
+    if (connection.link.execution === "remote") {
+      return this.sftp(id, [sftpCommand(action)], signal, timeoutMs, cleanup);
+    }
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(new ToolError("TRANSFER_TIMEOUT", "Local transfer exceeded its time limit")), timeoutMs);
+    const signals = [this.lifetime.signal, connection.lifetime.signal, deadline.signal];
+    const request = this.requestSignal(connection, signal, cleanup);
+    if (request) signals.push(request);
+    const completion = copyLocalTransfer(action, this.config.maxTransferBytes, AbortSignal.any(signals));
+    connection.transferRequests.add(completion);
+    try { await completion; }
+    finally {
+      clearTimeout(timer);
+      connection.transferRequests.delete(completion);
+    }
+  }
+
   /** Run a batch of SFTP commands over the existing ControlMaster instead of the worker protocol. */
   async sftp(id: string, commands: string[], signal?: AbortSignal, timeoutMs = 120000, allowDraining = false): Promise<void> {
     const connection = this.ready(id, allowDraining);
+    const link = connection.link;
+    if (link.execution !== "remote") throw new ToolError("SFTP_UNAVAILABLE", "Local connections transfer files directly");
     const operationSignal = this.requestSignal(connection, signal, allowDraining);
     const combined = AbortSignal.any([this.lifetime.signal, connection.lifetime.signal, ...(operationSignal ? [operationSignal] : [])]);
     checkAbort(combined);
     const child = spawn("sftp", [
-      ...sftpOptions(this.config, connection.target, connection.socket, connection.supportedOptions),
+      ...sftpOptions(this.config, connection.target, link.socket, link.supportedOptions),
       "-q", "-b", "-", connection.target.host,
     ], { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment(), detached: true });
     let stderr = "";
@@ -363,9 +416,9 @@ export class SshTransport {
       if (combined.aborted) abort();
       child.stdin!.end(commands.join("\n") + "\n");
     });
-    connection.sftpRequests.add(completion);
+    connection.transferRequests.add(completion);
     try { await completion; }
-    finally { connection.sftpRequests.delete(completion); }
+    finally { connection.transferRequests.delete(completion); }
   }
 
   /** Expose the compact public identity, keeping process and protocol details internal. */
@@ -382,7 +435,7 @@ export class SshTransport {
   sessions(): { sessions: ConnectionSummary[] } {
     if (this.closed) return { sessions: [] };
     const sessions = [...this.connections.values()]
-      .filter((connection) => connection.state === "ready")
+      .filter((connection) => connection.state === "ready" && connection.published)
       .map((connection) => this.summary(connection));
     return { sessions };
   }
@@ -420,11 +473,13 @@ export class SshTransport {
       const cleanup = await connection.worker.shutdown(timeout);
       connection.cleanup = connection.transferCleanupUnconfirmed ? "unconfirmed" : cleanup;
     } finally {
-      await Promise.allSettled([...connection.sftpRequests]);
+      await Promise.allSettled([...connection.transferRequests]);
       connection.worker.disconnect("Connection closed");
-      connection.master.kill("SIGTERM");
       connection.state = "closed";
-      await rm(connection.socket, { force: true });
+      if (connection.link.execution === "remote") {
+        connection.link.master.kill("SIGTERM");
+        await rm(connection.link.socket, { force: true });
+      }
     }
   }
 

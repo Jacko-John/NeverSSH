@@ -5,7 +5,7 @@ description: Develop remote projects through NeverSSH MCP tools (ssh_*), includi
 
 # NeverSSH
 
-NeverSSH exposes the user's existing SSH access as MCP tools. The client's own shell and file tools still act locally. Project files, command directories, and skill resources passed to NeverSSH are remote; `localPath` on transfer tools is the exception.
+NeverSSH exposes the user's existing SSH access as MCP tools. Project files, command directories, and skill resources belong to the selected connection. The client's own shell and file tools and transfer `localPath` use the MCP host.
 
 If the `ssh_*` tools are missing, install them from [references/installation.md](references/installation.md).
 
@@ -13,6 +13,7 @@ If the `ssh_*` tools are missing, install them from [references/installation.md]
 
 - `ssh_sessions({})` lists live connections; reuse a `connection_id` instead of opening another one.
 - `ssh_connect({host,user?,port?})` opens one. `host` is an alias, hostname, or IP; never pass `user@host`, SSH options, passwords, or keys.
+- When the server advertises local execution, `ssh_connect({host:"local"})` starts the worker directly on the MCP host under its current account. Read the returned `~/.neverssh/AGENTS.md` guidance. Use the returned `workspace_id` and a listed `skill_name` with `ssh_skill_read` for `~/.neverssh/skills`. Use the `connection_id` to open a separate project workspace. Local uploads and downloads copy through staging on the MCP host.
 - Prefer these tools over raw `ssh`/`scp`/`sftp`: they carry the access policy, connection reuse, task logs, and edit checks.
 
 ## Develop a remote project

@@ -118,7 +118,7 @@ describe("MCP and connections", () => {
     expect(listing.tools.some((tool) => tool.name === "ssh_disconnect")).toBe(false);
     for (const tool of listing.tools) {
       expect(tool.outputSchema, tool.name).toBeUndefined();
-      expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
+      expect(tool.annotations?.destructiveHint, tool.name).toBe(!tool.annotations?.readOnlyHint && tool.name !== "ssh_connect");
     }
     for (const name of ["ssh_exec", "ssh_poll", "ssh_input", "ssh_cancel", "ssh_jobs"]) {
       expect(listing.tools.some((tool) => tool.name === name)).toBe(false);

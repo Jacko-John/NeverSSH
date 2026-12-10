@@ -34,7 +34,7 @@ const remoteSkillSchema = z.strictObject({
 const metadataSchema = z.object({ name: cleanString.trim().min(1).max(64), description: cleanString.trim().min(1).max(1024) });
 type RemoteContext = z.infer<typeof remoteContextSchema>;
 type WorkspaceTransport = Pick<SshTransport, "run" | "cwd" | "isReady"> & {
-  get(id: string): { waitBudget: WaitBudget };
+  get(id: string): { waitBudget: WaitBudget; link: { execution: "local" | "remote" } };
 };
 type Workspace = {
   id: string; connectionId: string; root: string; skillDirectories: string[]; catalogOrder: number;
@@ -43,7 +43,7 @@ type Workspace = {
 type PendingDelivery = {
   workspace: Workspace; snapshot: RuleSnapshot; confirmedBefore: number; catalogOrder?: number; readCondition?: string | undefined;
 };
-type ContextDetails = Omit<WorkspaceContext, "workspace_id" | "connection_id">;
+type ContextDetails = Omit<WorkspaceContext, "workspace_id" | "connection_id" | "execution">;
 type OperationScope = { connection_id: string; workspace_id?: undefined } | { connection_id?: undefined; workspace_id: string };
 
 /** Compare remote POSIX ancestry without claiming an operating-system sandbox. */
@@ -323,7 +323,8 @@ export class WorkspaceManager {
     if (value.directory !== skill.directory || !within(skill.directory, value.path)) {
       throw new ToolError("SKILL_PATH_CHANGED", "The skill directory changed; reopen the project with ssh_workspace_open before reading it");
     }
-    return { ...value, workspace_id: id, connection_id: workspace.connectionId, name: selected, execution: "remote" };
+    const { execution } = this.ssh.get(workspace.connectionId).link;
+    return { ...value, workspace_id: id, connection_id: workspace.connectionId, name: selected, execution };
   }
 
   private validateScope(scope: WorkspaceScope): asserts scope is OperationScope {
@@ -351,7 +352,8 @@ export class WorkspaceManager {
       if (bodies.size === MAX_RULE_HINTS) break;
     }
     this.lastRules = bodies && { workspaceId: workspace.id, bodies };
-    const context = { ...details, workspace_id: workspace.id, connection_id: workspace.connectionId };
+    const { execution } = this.ssh.get(workspace.connectionId).link;
+    const context = { ...details, workspace_id: workspace.id, connection_id: workspace.connectionId, execution };
     this.pending.set(context, pending);
     return context;
   }

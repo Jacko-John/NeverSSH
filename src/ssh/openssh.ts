@@ -3,10 +3,13 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Config, Endpoint, SshTarget } from "../config";
 import { bounded, ToolError } from "../errors";
+import { LOCAL_HOST, resolveLocalTarget } from "./local";
 
-export type ResolvedTarget = {
+export type ResolvedSshTarget = {
+  kind: "ssh";
   target: SshTarget; endpoint: Endpoint; key: string; supportedOptions: ReadonlySet<string>;
 };
+export type ResolvedTarget = ResolvedSshTarget | ReturnType<typeof resolveLocalTarget>;
 
 /** Apply the same non-interactive security and connection policy to SSH and SFTP. */
 function connectionOptions(config: Config, supportedOptions?: ReadonlySet<string>): string[] {
@@ -56,8 +59,9 @@ export function sshFailure(message: string): ToolError {
   return new ToolError(code, message || "SSH connection failed");
 }
 
-/** Ask OpenSSH to resolve a specific target, including Include/Match and command-line overrides. */
-export async function resolveTarget(config: Config, target: SshTarget, signal?: AbortSignal): Promise<ResolvedTarget> {
+/** Resolve the opted-in local target directly and let OpenSSH evaluate its own destinations. */
+export async function resolveTarget(config: Config, target: SshTarget, signal?: AbortSignal, enableLocal = false): Promise<ResolvedTarget> {
+  if (enableLocal && target.host === LOCAL_HOST) return resolveLocalTarget(target);
   const child = spawn("ssh", ["-G", ...sshOptions(config, target, "none", true), target.host], {
     stdio: ["ignore", "pipe", "pipe"], env: sshEnvironment(),
   });
@@ -70,7 +74,7 @@ export async function resolveTarget(config: Config, target: SshTarget, signal?: 
   });
   child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-8192); });
   child.on("error", (error) => { failure = new ToolError("SSH_UNAVAILABLE", error.message); });
-  const completion = new Promise<ResolvedTarget>((resolve, reject) => child.once("close", (code) => {
+  const completion = new Promise<ResolvedSshTarget>((resolve, reject) => child.once("close", (code) => {
     if (failure) return reject(failure);
     if (code !== 0) return reject(sshFailure(stderr.trim()));
     // Hash the full effective configuration for reuse, but retain only the settings we consume.
@@ -86,7 +90,7 @@ export async function resolveTarget(config: Config, target: SshTarget, signal?: 
       else supportedOptions.add(name);
     }
     if (!host || !user || !Number.isInteger(port) || port < 1 || port > 65535) return reject(new ToolError("SSH_FAILED", "OpenSSH returned an invalid destination"));
-    resolve({ target, endpoint: { host, user, port }, key: createHash("sha256").update(stdout).digest("hex"), supportedOptions });
+    resolve({ kind: "ssh", target, endpoint: { host, user, port }, key: createHash("sha256").update(stdout).digest("hex"), supportedOptions });
   }));
   try { return await bounded(completion, 10000, "SSH_TIMEOUT", "SSH configuration resolution timed out", signal); }
   finally { if (child.exitCode === null) child.kill("SIGKILL"); }

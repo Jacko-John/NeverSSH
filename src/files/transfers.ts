@@ -1,13 +1,12 @@
-/** Mediates the only tools allowed to read or write local user files. */
+/** Validate transfer endpoints and commit staged payloads for SSH and local connections. */
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rename, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Config } from "../config";
 import { type RemoteResult, SshTransport } from "../ssh/transport";
 import { bounded, checkAbort, ToolError } from "../errors";
-import { hashPayload, withStagingFile } from "./staging";
+import { hashPayload, READ_PAYLOAD, withStagingFile } from "./staging";
 
 /** Keep one wording for every transfer-root rejection. */
 function outsideTransferRoot(): Error {
@@ -64,20 +63,12 @@ function resolveFrom(value: string, base: string, home: string): string {
   return expanded.startsWith("/") ? posix.normalize(expanded) : posix.normalize(posix.join(base, expanded));
 }
 
-/** Escape one SFTP batch argument; CR/LF cannot be represented in a batch line. */
-function sftpQuote(value: string): string {
-  if (value.includes("\n") || value.includes("\r")) throw new Error("SFTP transfer paths cannot contain newlines");
-  return value.replace(/([\\\s"'*?[\]!#])/g, "\\$1");
-}
-
 /** File revisions and transfers must resolve the same request to the same path. */
 export function remotePath(path: string, home: string, cwd?: string): string {
   return resolveFrom(path, cwd ? resolveFrom(cwd, home, home) : home, home);
 }
 
 type TransferTarget = { path: string; exists: boolean; size?: number; sha256?: string };
-
-const READ_PAYLOAD = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 export type TransferOptions = {
   localPath: string;
@@ -114,7 +105,7 @@ function hashingProgress(phase: TransferPhase, observe?: TransferObserver) {
   });
 }
 
-/** Upload one bounded binary file over SFTP, reusing the authenticated ControlMaster. */
+/** Stage and verify one bounded binary upload on the selected connection. */
 export async function upload(ssh: SshTransport, connectionId: string, args: TransferOptions, cwd?: string,
   signal?: AbortSignal, observe?: TransferObserver): Promise<RemoteResult> {
   checkAbort(signal);
@@ -137,7 +128,7 @@ export async function upload(ssh: SshTransport, connectionId: string, args: Tran
           return info.exists === true && typeof info.size === "number" ? info.size : undefined;
         },
       });
-      await ssh.sftp(connectionId, [`put ${sftpQuote(snapshot)} ${sftpQuote(temporary)}`], signal, timeoutMs);
+      await ssh.transfer(connectionId, { op: "put", source: snapshot, destination: temporary }, signal, timeoutMs);
       checkAbort(signal);
       // The worker verifies and atomically commits in one request; its intermediate phase is not observed.
       observe?.({ phase: "verifying_and_committing" });
@@ -157,7 +148,7 @@ export async function upload(ssh: SshTransport, connectionId: string, args: Tran
 /** A commit may already have removed staging; an unsuccessful rm alone does not prove a leak. */
 async function removeRemoteStaging(ssh: SshTransport, connectionId: string, temporary: string): Promise<boolean> {
   try {
-    await ssh.sftp(connectionId, [`rm ${sftpQuote(temporary)}`], undefined, 10000, true);
+    await ssh.transfer(connectionId, { op: "rm", path: temporary }, undefined, 10000);
     return true;
   } catch {
     try {
@@ -185,7 +176,7 @@ async function uploadTarget(ssh: SshTransport, connectionId: string, args: Trans
   return target.path;
 }
 
-/** Download over SFTP into a private local temporary file before committing atomically. */
+/** Download into a private local temporary file before committing atomically. */
 export async function download(ssh: SshTransport, connectionId: string, args: TransferOptions,
   cwd?: string, signal?: AbortSignal, observe?: TransferObserver): Promise<RemoteResult> {
   checkAbort(signal);
@@ -195,7 +186,7 @@ export async function download(ssh: SshTransport, connectionId: string, args: Tr
     throw new Error("Local destination exists; set overwrite=true explicitly");
   }
   const requested = remotePath(args.remotePath, ssh.cwd(connectionId), cwd);
-  // Check existence and size without reading the file; SFTP carries the bytes once.
+  // Fix the canonical source and check its size before moving its bytes.
   const info = await ssh.run(connectionId, "stat", {
     path: requested, ...(args.expectedRemotePath && { expectedPath: args.expectedRemotePath }),
   }, undefined, signal) as unknown as TransferTarget;
@@ -207,7 +198,7 @@ export async function download(ssh: SshTransport, connectionId: string, args: Tr
       phase: "transferring", totalBytes: info.size,
       sampleBytes: async () => (await stat(temporary)).size,
     });
-    await ssh.sftp(connectionId, [`get ${sftpQuote(remote)} ${sftpQuote(temporary)}`], signal, ssh.config.transferTimeoutSeconds * 1000);
+    await ssh.transfer(connectionId, { op: "get", source: remote, destination: temporary }, signal, ssh.config.transferTimeoutSeconds * 1000);
     observe?.({ phase: "verifying" });
     const handle = await open(temporary, READ_PAYLOAD);
     let payload;

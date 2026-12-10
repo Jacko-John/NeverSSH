@@ -11,6 +11,7 @@ export type SkillSummary = {
 };
 export type GitSummary = { root: string | null; branch: string | null; status: string; omitted: number };
 export type WorkspaceContext = {
+  execution: "local" | "remote";
   workspace_id: string;
   connection_id: string;
   root: string;
@@ -38,6 +39,6 @@ export type PreparedScope = {
 };
 export type SkillRead = {
   workspace_id: string; connection_id: string; name: string;
-  path: string; directory: string; execution: "remote"; content: string; sha256: string;
+  path: string; directory: string; execution: "local" | "remote"; content: string; sha256: string;
   resources: string[]; warnings: string[];
 };

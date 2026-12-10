@@ -1240,14 +1240,14 @@ class ContextTransport {
   skillFiles: { path: string; scope: string; content: string }[] = [];
   malformed = false;
 
-  get(id: string): { waitBudget: WaitBudget } {
+  get(id: string): { waitBudget: WaitBudget; link: { execution: "remote" } } {
     if (!this.available.has(id)) throw new ToolError("CONNECTION_NOT_FOUND", "Fixture connection was evicted");
     let budget = this.budgets.get(id);
     if (!budget) {
       budget = new WaitBudget();
       this.budgets.set(id, budget);
     }
-    return { waitBudget: budget };
+    return { waitBudget: budget, link: { execution: "remote" } };
   }
 
   isReady(id: string): boolean { return this.available.has(id); }

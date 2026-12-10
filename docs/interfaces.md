@@ -44,6 +44,8 @@
 
 每行一个 SSH 入口，可直接传给 `ssh_connect`。没有候选时返回 `No SSH candidates found.`。
 
+用 `--enable-local` 启动服务后，访问规则允许时也会列出本机入口 `local`。
+
 ### 示例
 
 #### 请求
@@ -88,6 +90,8 @@ build-server
 ### 返回
 
 返回 `Connection: <connection_id>`。拿到 ID 后即可调用远端命令和文件工具；任务工具只使用 `task_id`。
+
+当服务启用了 `--enable-local`，传入 `{"host":"local"}` 会以当前账号直接启动本机 worker。第一个文本块给出连接 ID，第二个文本块给出 `~/.neverssh` 的工作区 ID、适用的 `AGENTS.md` 和 `skills/<目录>/SKILL.md` 的名称与描述。把这个工作区 ID 和列出的名称传给 `ssh_skill_read` 即可读取技能或引用资源。开发其他本机项目时，用连接 ID 和项目路径调用 `ssh_workspace_open`。普通 SSH 连接从打开目标项目时开始读取其规则和技能。
 
 `connection_id` 是当前 MCP 实例内唯一的 8 位小写十六进制 ID。本实例不重复分配 ID；MCP 重启后需要重新连接。
 
@@ -142,6 +146,7 @@ Connection: 7a2c9d4f
 | 错误码 | 原因 | 处理方式 |
 | --- | --- | --- |
 | `TARGET_DENIED` | 目标、账号或端口不在开放范围内 | 检查本地访问规则 |
+| `INVALID_LOCAL_TARGET` | 给本机进程指定了 SSH 用户或端口 | 连接 `local` 时省略 `user` 和 `port` |
 | `SSH_UNAVAILABLE` | 本机 SSH 客户端不可用 | 检查 OpenSSH 安装及 PATH |
 | `SSH_HOST_KEY_ERROR` | 主机密钥验证失败 | 在本机核实服务器身份和信任记录 |
 | `SSH_AUTH_FAILED` | SSH 认证失败 | 检查本机账号、密钥或 SSH Agent |
@@ -163,7 +168,7 @@ Connection: 7a2c9d4f
 
 ### 返回
 
-每行一条连接，格式为 `connection_id  user@host:port`。`host` 是建连时传入的入口，`user` 和 `port` 是实际登录账号和端口。没有可用连接时返回 `No active connections.`。
+每行一条连接。SSH 连接显示为 `connection_id  user@host:port`，其中 `host` 是建连时传入的入口，`user` 和 `port` 是实际登录账号和端口。本机进程显示为 `connection_id  user@local (local process)`。没有可用连接时返回 `No active connections.`。
 
 ### 示例
 

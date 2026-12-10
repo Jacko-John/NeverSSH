@@ -19,12 +19,12 @@ export class Runtime {
   private closing?: Promise<void>;
   private readonly closingConnections = new Map<string, Promise<RemoteResult>>();
 
-  constructor(readonly config: Config) {
-    this.ssh = new SshTransport(config);
+  constructor(readonly config: Config, readonly options: { enableLocal?: boolean; noDestructiveHints?: boolean } = {}) {
+    this.ssh = new SshTransport(config, options.enableLocal);
     const taskIds = new ShortIds();
     this.tasks = new TaskManager(this.ssh, taskIds);
     this.transfers = new TransferTaskManager(this.ssh, this.files, taskIds);
-    this.discovery = new Discovery(config);
+    this.discovery = new Discovery(config, options.enableLocal);
     this.workspaces = new WorkspaceManager(this.ssh);
   }
 

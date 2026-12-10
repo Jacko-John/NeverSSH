@@ -55,7 +55,6 @@ test("interface document covers every registered tool", async () => {
 });
 
 test("project operations accept exactly one scope and retain strict portable input schemas", () => {
-  const largestReview = Array.from({ length: 2048 }, (_, index) => index.toString(16).padStart(64, "0"));
   for (const { name, args } of scopedRequests) {
     const input = toolContracts[name].input;
     expect(input.safeParse({ ...args, connection_id: "1234abcd" }).success, name).toBe(true);
@@ -64,16 +63,7 @@ test("project operations accept exactly one scope and retain strict portable inp
     expect(input.safeParse({ ...args, connection_id: "1234abcd", workspace_id: "ws_abcd1234" }).success, name).toBe(false);
     expect(input.safeParse({ ...args, workspace_id: "abcd1234" }).success, name).toBe(false);
     expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", host: "other" }).success, name).toBe(false);
-    const ack = { workspace_rules_ack: "1a".repeat(32) };
-    expect(input.safeParse({ ...args, connection_id: "1234abcd", ...ack }).success, name).toBe(false);
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", ...ack }).success, name).toBe(name !== "ssh_bash");
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: "invalid" }).success, name).toBe(false);
-    const receipts = [ack.workspace_rules_ack, "2b".repeat(32)];
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: receipts }).success, name).toBe(name !== "ssh_bash");
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: largestReview }).success, name).toBe(name !== "ssh_bash");
-    for (const invalid of [[], ["invalid"], [...largestReview, ack.workspace_rules_ack]]) {
-      expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: invalid }).success, name).toBe(false);
-    }
+    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: "1a".repeat(32) }).success, name).toBe(false);
   }
   for (const { name, inputSchema } of tools) {
     expect(inputSchema.type, name).toBe("object");
@@ -115,6 +105,10 @@ test("workspace contracts validate handles, defaults, bounded lists, and unknown
   expect(open.safeParse({ connection_id: "1234abcd", path: "/srv/app", skill_directories: Array(17).fill("skills") }).success).toBe(false);
   expect(open.safeParse({ connection_id: "1234abcd", path: "/srv/app", workspace_id: scope.workspace_id }).success).toBe(false);
   const skill = { ...scope, skill_name: "testing" };
+  const personal = { connection_id: "1234abcd", skill_name: "testing" };
+  expect(read.parse(personal)).toEqual({ ...personal, resource: "SKILL.md" });
+  expect(read.safeParse({ ...personal, ...scope }).success).toBe(false);
+  expect(read.safeParse({ skill_name: "testing" }).success).toBe(false);
   expect(read.parse(skill)).toEqual({ ...skill, resource: "SKILL.md" });
   expect(read.safeParse({ ...skill, resource: "references/checks.md" }).success).toBe(true);
   expect(read.safeParse({ ...skill, resource: "" }).success).toBe(false);

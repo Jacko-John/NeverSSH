@@ -80,23 +80,23 @@ test("local connect loads the rules and catalog, refreshes skills, and keeps pro
 
   const connected = await call("ssh_connect", { host: "local" });
   const connection_id = field(connected, /^Connection: ([a-f0-9]{8})$/m);
-  const workspace_id = field(connected, /^Workspace: (ws_[a-f0-9]{8})$/m);
-  expect(connected).toContain("Local root: " + profile);
-  expect(connected).toContain("Local connection instructions: " + join(profile, "AGENTS.md"));
+  expect(connected).not.toMatch(/workspace|ws_[0-9a-f]{8}|[0-9a-f]{64}/i);
+  expect(connected).toContain("~/.neverssh/AGENTS.md");
   expect(connected).toContain("Run the local checks.");
   expect(connected).toContain("- review: Review the project.");
   expect(connected).not.toContain("Read the local checklist.");
-  const selected = { workspace_id, skill_name: "review" };
-  expect(await call("ssh_skill_read", selected)).toContain("Read the local checklist.");
+  const selected = { connection_id, skill_name: "review" };
+  const personal = await call("ssh_skill_read", selected);
+  expect(personal).toContain("Read the local checklist.");
+  expect(personal).toContain("Connection: " + connection_id);
+  expect(personal).not.toMatch(/Workspace:|workspace_rules_ack|[0-9a-f]{64}/);
   expect(await call("ssh_skill_read", { ...selected, resource: "references/check.md" })).toContain("Check the diff.");
   expect(await call("ssh_skill_read", { ...selected, resource: "../../AGENTS.md" }, true)).toContain("Error:");
-  await call("ssh_read_file", { workspace_id, file_path: "AGENTS.md",
-    workspace_rules_ack: field(connected, /^workspace_rules_ack: ([a-f0-9]{64})$/m) });
 
   await writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: Updated catalog.\n---\nUpdated checklist.\n");
   const refreshes = await Promise.all(Array.from({ length: 6 }, () => call("ssh_connect", { host: "local" })));
   for (const refreshed of refreshes) {
-    expect(refreshed).toContain("Workspace: " + workspace_id);
+    expect(refreshed).not.toMatch(/Workspace:|workspace_rules_ack/);
     expect(refreshed).toContain("Connection: " + connection_id);
     expect(refreshed).toContain("Run the local checks.");
     expect(refreshed).toContain("- review: Updated catalog.");
@@ -112,9 +112,9 @@ test("local connect loads the rules and catalog, refreshes skills, and keeps pro
   const scope = { workspace_id: field(opened, /^Workspace: (ws_[a-f0-9]{8})$/m) };
   const file = { ...scope, file_path: "sample.txt" };
   const edit = { ...file, old_string: "before", new_string: "after" };
-  const ack = field(opened, /^workspace_rules_ack: ([a-f0-9]{64})$/m);
-  expect(await call("ssh_edit_file", edit, true)).toContain("WORKSPACE_RULES_CHANGED");
-  expect(await call("ssh_edit_file", { ...edit, workspace_rules_ack: ack }, true)).toContain("FILE_NOT_READ");
+  expect(opened).toContain("Use the project tests.");
+  expect(opened).not.toMatch(/workspace_rules_ack|[0-9a-f]{64}/);
+  expect(await call("ssh_edit_file", edit, true)).toContain("FILE_NOT_READ");
   expect(await call("ssh_read_file", file)).toContain("before");
   await call("ssh_edit_file", edit);
   expect(await readFile(join(project, "sample.txt"), "utf8")).toBe("after");
@@ -140,7 +140,7 @@ test("an empty home supports local binary upload and download with normal stagin
     expect(await call("ssh_connect", { host: "local", ...options }, true)).toContain("INVALID_LOCAL_TARGET");
   }
   const connected = await call("ssh_connect", { host: "local" });
-  expect(connected).toContain("No AGENTS.md");
+  expect(connected).toMatch(/^Connection: [a-f0-9]{8}$/);
   const connection_id = field(connected, /^Connection: ([a-f0-9]{8})$/m);
   const source = join(home, "transfers", "in [1].bin");
   const destination = join(home, "transfers", "out #2.bin");
@@ -207,6 +207,7 @@ test("one stdio client can use both the local worker and an authenticated SSH co
     const remoteResult = await call("ssh_connect", { host: "fixture" });
     const remoteId = field(remoteResult, /^Connection: ([a-f0-9]{8})$/);
     expect(remoteId).not.toBe(localId);
+    expect(await call("ssh_skill_read", { connection_id: remoteId, skill_name: "review" }, true)).toContain("INVALID_SCOPE");
     expect(await call("ssh_bash", { connection_id: remoteId, command: "pwd" })).toBe(remote.workspace + "\n");
     expect(await call("ssh_bash", { connection_id: localId, command: "pwd" })).toBe(home + "\n");
     await call("ssh_close", { connection_id: localId });

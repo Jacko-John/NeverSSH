@@ -42,20 +42,18 @@ test("a delayed inspection cannot reintroduce a rule after a newer inspection fo
   expect(rules.review(fresh, 0)?.updated).toEqual([root, child]);
 });
 
-test("a group receipt confirms its unchanged members when another rule has since been replaced", () => {
+test("displaying siblings only records the versions still current at delivery", () => {
   const rules = new WorkspaceRules();
-  const root = instruction("/project", "Shared text");
-  const child = instruction("/project/src", "Shared text");
+  const root = instruction("/project", "Root");
+  const child = instruction("/project/src", "Child");
   const scopes = [root.scope, child.scope];
   const early = rules.observe({ rule_scopes: scopes, instructions: [root, child] }, 1)!;
-  const group = rules.review(early, 0)!;
-  rules.displayed(early);
-  const revised = instruction(child.scope, "Revised text");
+  const revised = instruction(child.scope, "Revised child");
   const current = rules.observe({ rule_scopes: scopes, instructions: [root, revised] }, 2)!;
-  const missing = rules.review(current, 0, group.token)!;
-  expect(missing.updated).toEqual([revised]);
-  expect(missing.changed).toBe(true);
-  expect(rules.review(current, rules.confirmedThrough, missing.token)).toBeUndefined();
+  rules.displayed(early);
+  expect(rules.review(current, rules.shownThrough)?.updated).toEqual([revised]);
+  rules.displayed(current);
+  expect(rules.review(current, rules.shownThrough)).toBeUndefined();
 });
 
 test("a delayed command shows only the still-current part of its guidance", () => {
@@ -66,35 +64,32 @@ test("a delayed command shows only the still-current part of its guidance", () =
   const scopes = [root.scope, original.scope];
   const early = rules.observe({ rule_scopes: scopes, instructions: [root, original] }, 1)!;
   const current = rules.observe({ rule_scopes: scopes, instructions: [root, revised] }, 2)!;
-  const late = rules.presentation(early, false)!;
+  const late = rules.presentation(early)!;
   expect(late.updated).toEqual([root]);
   rules.displayed(early);
-  expect(rules.presentation(current, false)?.updated).toEqual([revised]);
-  expect(rules.review(current, 0, late.token)?.updated).toEqual([revised]);
+  expect(rules.presentation(current)?.updated).toEqual([revised]);
+  expect(rules.review(current, rules.shownThrough)?.updated).toEqual([revised]);
 });
 
-test("receipts from a nested file can still confirm only its root rule after unrelated reviews", () => {
+test("unrelated deliveries preserve the displayed state of root and nested rules", () => {
   const rules = new WorkspaceRules();
   const root = instruction("/project", "Root");
   const docs = instruction("/project/docs", "Docs");
   const docsScopes = [root.scope, docs.scope];
   let order = 0;
   const pair = rules.observe({ rule_scopes: docsScopes, instructions: [root, docs] }, ++order)!;
-  const both = rules.review(pair, rules.confirmedThrough)!.token;
+  expect(rules.review(pair, rules.shownThrough)?.updated).toEqual([root, docs]);
   rules.displayed(pair);
   for (let i = 0; i <= MAX_KNOWN_RULES; i++) {
     const changing = instruction("/project/changing", String(i));
     const view = rules.observe({ rule_scopes: [root.scope, changing.scope], instructions: [root, changing] }, ++order)!;
-    rules.review(view, rules.confirmedThrough);
     rules.displayed(view);
   }
   const rootOnly = rules.observe({ rule_scopes: [root.scope], instructions: [root] }, ++order)!;
-  expect(rules.review(rootOnly, rules.confirmedThrough, both)).toBeUndefined();
-  expect(rules.review(rootOnly, rules.confirmedThrough)).toBeUndefined();
-  expect(rules.review(pair, rules.confirmedThrough)?.updated).toEqual([docs]);
-  expect(rules.review(pair, rules.confirmedThrough, both)).toBeUndefined();
+  expect(rules.review(rootOnly, rules.shownThrough)).toBeUndefined();
+  expect(rules.review(pair, rules.shownThrough)).toBeUndefined();
 
   const revised = instruction(docs.scope, "Revised docs");
   const current = rules.observe({ rule_scopes: docsScopes, instructions: [root, revised] }, ++order)!;
-  expect(rules.review(current, rules.confirmedThrough, both)?.updated).toEqual([revised]);
+  expect(rules.review(current, rules.shownThrough)?.updated).toEqual([revised]);
 });

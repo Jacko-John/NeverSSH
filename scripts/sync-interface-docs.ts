@@ -31,10 +31,6 @@ const operationScope = {
   connection_id: "远端连接 ID；与 workspace_id 必须且只能填写一个。",
   workspace_id: "远端工作区 ID；与 connection_id 必须且只能填写一个。",
 };
-const fileScope = {
-  ...operationScope,
-  workspace_rules_ack: "仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。",
-};
 const descriptions: Record<string, Record<string, string>> = {
   "ssh_connect.input": {
     host: "SSH 别名、主机名或 IP，例如 dev-server。账号单独填写在 user。",
@@ -63,34 +59,35 @@ const descriptions: Record<string, Record<string, string>> = {
   "ssh_workspace_open.input": {
     connection_id: "打开项目所用的远端连接 ID。",
     path: "已存在的远端项目目录；支持绝对路径、~/ 和相对于远端 HOME 的路径。",
-    reread_rules: "设为 true 重新展示根目录的 AGENTS.md，并清除之前的规则确认。下次访问子目录时再展示该目录的规则。",
+    reread_rules: "设为 true 重新展示根目录的 AGENTS.md，并重置服务记录的规则展示历史。下次访问子目录时再展示该目录的规则。",
     skill_directories: "替换默认远端 skill 搜索目录，统一从工作区根目录解析一次；默认 .agents/skills 和 .claude/skills，不支持随目标路径发现子目录 skill。绝对路径和 ~/ 指向远端共享目录；空数组关闭发现。",
   },
   "ssh_skill_read.input": {
-    workspace_id: "skill 所属的工作区 ID。",
-    skill_name: "工作区目录列出的 skill 名称，例如 testing 或 shared@testing；原样使用目录中的名称。",
-    resource: "相对于远端 skill 目录的 UTF-8 文本资源路径；默认读取 SKILL.md，不执行脚本。",
+    connection_id: "读取本机个人 skill 时，填 ssh_connect 返回的本机连接 ID。与 workspace_id 选择一个。",
+    workspace_id: "读取项目 skill 时，填显式打开项目得到的工作区 ID。与 connection_id 选择一个。",
+    skill_name: "连接或工作区列出的 skill 名称，例如 testing 或 shared@testing；原样使用目录中的名称。",
+    resource: "相对于所选 skill 目录的 UTF-8 文本资源路径；默认读取 SKILL.md，不执行脚本。",
   },
   "ssh_read_file.input": {
-    ...fileScope,
+    ...operationScope,
     file_path: "远端文件路径；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
     offset: "文本起始行号，省略时从第 1 行开始。",
     limit: "最多读取的文本行数，省略时为 2000 行。",
   },
   "ssh_write_file.input": {
-    ...fileScope,
+    ...operationScope,
     file_path: "目标远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
     content: "完整文件内容；字符数上限随 maxFileBytes 配置，远端另按 UTF-8 字节数校验。",
   },
   "ssh_edit_file.input": {
-    ...fileScope,
+    ...operationScope,
     file_path: "要编辑的远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
     old_string: "要替换的原文；不能为空，且不能含 NUL。字符数上限随 maxFileBytes 配置。",
     new_string: "替换后的文本；字符数上限随 maxFileBytes 配置，结果另受远端文件字节上限约束。",
     replace_all: "为 true 时替换所有匹配；否则必须恰好匹配一次。",
   },
   "ssh_upload.input": {
-    ...fileScope,
+    ...operationScope,
     cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
     wait_seconds: transferWait,
     localPath: "本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。",
@@ -99,7 +96,7 @@ const descriptions: Record<string, Record<string, string>> = {
     expectedSha256: "期望的远端文件 SHA-256，小写十六进制；用于冲突检查。",
   },
   "ssh_download.input": {
-    ...fileScope,
+    ...operationScope,
     cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
     wait_seconds: transferWait,
     remotePath: "要下载的远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。",

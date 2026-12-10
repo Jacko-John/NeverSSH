@@ -144,7 +144,7 @@ describe("MCP and connections", () => {
     }
     expect(listing.tools.find((tool) => tool.name === "ssh_read_file")?.annotations?.readOnlyHint).toBe(true);
     const properties = (name: string) => Object.keys(listing.tools.find((tool) => tool.name === name)?.inputSchema.properties ?? {});
-    const fileScope = ["connection_id", "workspace_id", "workspace_rules_ack"];
+    const fileScope = ["connection_id", "workspace_id"];
     expect(properties("ssh_read_file")).toEqual([...fileScope, "file_path", "offset", "limit"]);
     expect(properties("ssh_write_file")).toEqual([...fileScope, "file_path", "content"]);
     expect(properties("ssh_edit_file")).toEqual([...fileScope, "file_path", "old_string", "new_string", "replace_all"]);

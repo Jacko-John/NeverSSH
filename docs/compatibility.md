@@ -2,6 +2,10 @@
 
 NeverSSH 不安装远端服务。远端 Python 源码由本地包提供，首次连接写入内容寻址的构建缓存，后续连接复用。
 
+## 本地 agent 测试版
+
+本机个人技能使用 `ssh_connect` 返回的 `connection_id`，项目技能使用 `ssh_workspace_open` 返回的 `workspace_id`。工作区文件工具由服务端记录已展示的规则。适配旧客户端时，移除文件调用中的 `workspace_rules_ack` 参数，收到 `WORKSPACE_RULES_CHANGED` 后阅读规则并原样重试。
+
 ## 0.10.0 客户端升级
 
 上传与下载默认最多前台等待 120 秒，`wait_seconds` 可设为 0～600 秒。等待到期返回 `task_id`，同一传输在后台继续。原来等待完成的调用方必须识别任务报告，并通过 `ssh_task_output` 确认传输完成后再使用目标文件。无需新增 MCP 工具；原任务列表、查询和停止接口均支持传输。

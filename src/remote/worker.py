@@ -229,7 +229,7 @@ class Worker:
             request_payload["_cancel_event"] = cancel_event
             self.requests[request_id] = FileRequest(file_ops_module.dispatch, request_payload, self.wake, cancel_event)
             return
-        if operation in ("workspace_open", "workspace_context", "workspace_read", "workspace_skill_read"):
+        if operation in ("local_profile", "workspace_open", "workspace_context", "workspace_read", "workspace_skill_read"):
             cancel_event = threading.Event()
             request_payload["_cancel_event"] = cancel_event
             self.requests[request_id] = FileRequest(workspace_module.dispatch, request_payload, self.wake, cancel_event)

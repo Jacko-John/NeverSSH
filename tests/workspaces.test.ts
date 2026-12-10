@@ -14,7 +14,7 @@ import { WaitBudget } from "../src/ssh/wait-queue";
 import { WorkspaceManager } from "../src/workspaces/manager";
 import { MAX_KNOWN_RULES } from "../src/workspaces/rules";
 import { contextText } from "../src/workspaces/text";
-import type { Instruction, RuleAcknowledgment } from "../src/workspaces/types";
+import type { Instruction } from "../src/workspaces/types";
 import { SshFixture } from "./fixture";
 
 const fixture = new SshFixture();
@@ -35,21 +35,6 @@ async function textCall(peer: Client, name: string, args: Record<string, unknown
 
 async function call(name: string, args: Record<string, unknown>, error = false): Promise<string> {
   return textCall(client, name, args, error);
-}
-
-/** Read the acknowledgement from the review the client actually received. */
-function acknowledgement(review: string): { workspace_rules_ack: RuleAcknowledgment } {
-  const array = /^"workspace_rules_ack": (\[.*\])$/m.exec(review);
-  if (array) {
-    const tokens: unknown = JSON.parse(array[1]!);
-    if (!Array.isArray(tokens) || !tokens.length || !tokens.every(token => typeof token === "string" && /^[a-f0-9]{64}$/.test(token))) {
-      throw new Error("Expected an array of rule receipts");
-    }
-    return { workspace_rules_ack: tokens };
-  }
-  const single = /^workspace_rules_ack: ([a-f0-9]{64})$/m.exec(review);
-  expect(single, review.slice(0, 2048)).not.toBeNull();
-  return { workspace_rules_ack: single![1]! };
 }
 
 async function pausedAccess(peer: Client, name: "ssh_read_file" | "ssh_download", args: Record<string, unknown>, guidance: string): Promise<string> {
@@ -171,12 +156,13 @@ describe("workspace context and instruction delivery", () => {
     expect(opened.text).toContain("git status --short -- .");
   });
 
-  test("a single-code client reviews root-to-leaf rules and creates its file on the first retry", async () => {
+  test("a write shows unseen ancestors in order and identical arguments create the file on retry", async () => {
     const root = await project({ "AGENTS.md": "Root rule.\n", "README.md": "readme", "backend/AGENTS.md": "Backend rule.\n",
       "backend/api/AGENTS.md": "API rule.\n", "frontend/AGENTS.md": "Frontend-only rule.\n" });
     const { id, text } = await open(root);
     const file_path = "backend/api/new/deep/file.txt";
-    const response = await client.callTool({ name: "ssh_write_file", arguments: { workspace_id: id, file_path, content: "new file\n" } });
+    const args = { workspace_id: id, file_path, content: "new file\n" };
+    const response = await client.callTool({ name: "ssh_write_file", arguments: args });
     expect(response.isError).toBe(true);
     expect(response.content).toHaveLength(2);
     const [result, guidance] = response.content;
@@ -184,56 +170,43 @@ describe("workspace context and instruction delivery", () => {
     const written = guidance?.type === "text" ? guidance.text : "";
     expect(written).toContain("Backend rule.\n");
     expect(written.indexOf("Backend rule.")).toBeLessThan(written.indexOf("API rule."));
-    expect(written).toContain("Root rule.\n");
-    expect(written.indexOf("Root rule.")).toBeLessThan(written.indexOf("Backend rule."));
+    expect(text).toContain("Root rule.");
+    expect(written).not.toContain("Root rule.");
     expect(written).not.toContain("Frontend-only rule.");
     expect(await stat(join(root, "backend/api/new")).catch(() => null)).toBeNull();
-    // A v0.7.0 client reads one 64-character value from the first response block.
-    const firstBlock = result?.type === "text" ? result.text : "";
-    const legacy = /^workspace_rules_ack: ([a-f0-9]{64})$/m.exec(firstBlock);
-    expect(legacy).not.toBeNull();
-    const prefix = "workspace_rules_ack: ";
-    const firstField = firstBlock.split("\n").find(line => line.startsWith(prefix));
-    expect(firstField?.slice(prefix.length)).toBe(legacy![1]!);
-    expect(await call("ssh_read_file", { workspace_id: id, file_path: "README.md", ...acknowledgement(text) })).toEndWith("\treadme");
-    const repeated = await call("ssh_write_file", { workspace_id: id, file_path, content: "new file\n",
-      workspace_rules_ack: legacy![1]! });
+    expect(JSON.stringify(response.content)).not.toMatch(/workspace_rules_ack|[a-f0-9]{64}/);
+    expect(await call("ssh_read_file", { workspace_id: id, file_path: "README.md" })).toEndWith("\treadme");
+    const repeated = await call("ssh_write_file", args);
     expect(repeated).not.toContain("Backend rule.");
     expect(repeated).not.toContain("API rule.");
     expect(await readFile(join(root, file_path), "utf8")).toBe("new file\n");
     await writeFile(join(root, "backend/api/AGENTS.md"), "Revised API rule.\n");
-    await pausedAccess(client, "ssh_read_file", { workspace_id: id, file_path, workspace_rules_ack: legacy![1]! }, "Revised API rule.");
+    await pausedAccess(client, "ssh_read_file", { workspace_id: id, file_path }, "Revised API rule.");
   });
 
-  test("new nested rules pause reads before recording a revision and explicit recovery resets confirmations", async () => {
+  test("new nested rules pause reads before recording a revision and explicit recovery redisplays guidance", async () => {
     const root = await project({ "AGENTS.md": "Root rule.\n", "src/AGENTS.md": "Nested rule.\n", "src/value.txt": "before\n" });
     const original = await open(root);
     const args = { workspace_id: original.id, file_path: "src/value.txt" };
     const paused = await pausedAccess(client, "ssh_read_file", args, "Nested rule.\n");
-    expect(paused).toContain("Root rule.\n");
+    expect(paused).not.toContain("Root rule.\n");
     expect(paused).not.toContain("     1\tbefore");
     const edit = { ...args, old_string: "before", new_string: "after" };
-    expect(await call("ssh_edit_file", edit, true)).toContain("WORKSPACE_RULES_CHANGED");
-    const retry = await pausedAccess(client, "ssh_read_file", args, "Nested rule.\n");
-    expect(retry).not.toContain("     1\tbefore");
-    const malformed = await call("ssh_read_file", { ...args, workspace_rules_ack: "invalid" }, true);
-    expect(malformed).not.toContain("     1\tbefore");
-    const wrongToken = await pausedAccess(client, "ssh_read_file", { ...args, workspace_rules_ack: "0".repeat(64) }, "Nested rule.\n");
-    expect(wrongToken).not.toContain("     1\tbefore");
-    expect(await call("ssh_read_file", { ...args, ...acknowledgement(retry) })).toBe("     1\tbefore");
+    expect(await call("ssh_edit_file", edit, true)).toContain("FILE_NOT_READ");
+    expect(await call("ssh_read_file", args)).toBe("     1\tbefore");
     await call("ssh_edit_file", edit);
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("after\n");
     const reopened = await open(root, true);
     expect(reopened.id).toBe(original.id);
     expect(reopened.text).not.toContain("Nested rule.");
     const write = { workspace_id: reopened.id, file_path: "src/new.txt", content: "new\n" };
-    const afterReopen = await call("ssh_write_file", { ...write, ...acknowledgement(retry) }, true);
+    const afterReopen = await call("ssh_write_file", write, true);
     expect(afterReopen).toContain("Nested rule.\n");
-    expect(afterReopen).toContain("Root rule.\n");
-    expect(acknowledgement(afterReopen)).not.toEqual(acknowledgement(retry));
+    expect(reopened.text).toContain("Root rule.\n");
+    expect(afterReopen).not.toContain("Root rule.");
     expect(await stat(join(root, "src/new.txt")).catch(() => null)).toBeNull();
-    expect(await call("ssh_write_file", { ...write, ...acknowledgement(afterReopen) })).not.toContain("Nested rule.");
-    await call("ssh_write_file", { workspace_id: reopened.id, file_path: "root.txt", content: "root guidance confirmed\n" });
+    expect(await call("ssh_write_file", write)).not.toContain("Nested rule.");
+    await call("ssh_write_file", { workspace_id: reopened.id, file_path: "root.txt", content: "root guidance displayed\n" });
     expect(await readFile(join(root, "src/new.txt"), "utf8")).toBe("new\n");
   });
 
@@ -245,46 +218,44 @@ describe("workspace context and instruction delivery", () => {
     const args = { workspace_id: id, file_path: "src/preview.bin" };
     const text = await pausedAccess(client, "ssh_read_file", args,
       `Project instructions: ${root}/src/AGENTS.md\nScope: ${root}/src\nSource image rule.\n`);
-    expect(text).toContain("Root image rule.");
+    expect(text).not.toContain("Root image rule.");
     expect(text).not.toContain(base64);
-    const second = await client.callTool({ name: "ssh_read_file", arguments: { ...args, ...acknowledgement(text) } });
+    const second = await client.callTool({ name: "ssh_read_file", arguments: args });
     expect(Boolean(second.isError)).toBe(false);
     expect(second.structuredContent).toBeUndefined();
     expect(second.content).toEqual([{ type: "image", data: base64, mimeType: "image/png" }]);
   });
 
-  test("one open receipt covers parallel reads and a partially covered scope asks only for its extra rules", async () => {
+  test("opening displays the root for parallel reads and a new directory shows only its own guidance", async () => {
     const root = await project({ "AGENTS.md": "Root guidance.\n", "a": "a", "b": "b", "c": "c",
       "docs/AGENTS.md": "Docs guidance.\n", "docs/page": "page" });
     const opened = await open(root);
-    const ack = acknowledgement(opened.text);
+    expect(opened.text).toContain("Root guidance.");
     const read = (file_path: string) => ({ workspace_id: opened.id, file_path });
-    // Discarding open's guidance still prevents a bare request from accessing the file.
-    const bare = await pausedAccess(client, "ssh_read_file", read("a"), "Root guidance.");
-    expect(bare).toContain("initial confirmation");
-    expect(acknowledgement(bare)).toEqual(ack);
-    const extra = await pausedAccess(client, "ssh_read_file", { ...read("docs/page"), ...ack }, "Docs guidance.");
+    expect(await call("ssh_read_file", read("a"))).toEndWith("\ta");
+    const extra = await pausedAccess(client, "ssh_read_file", read("docs/page"), "Docs guidance.");
     expect(extra).not.toContain("Root guidance.");
-    expect(await call("ssh_read_file", { ...read("docs/page"), ...acknowledgement(extra) })).toEndWith("\tpage");
+    expect(await call("ssh_read_file", { ...read("docs/page") })).toEndWith("\tpage");
     const recovered = await open(root, true);
+    expect(recovered.text).toContain("Root guidance.");
     const results = await Promise.all(["a", "b", "c"].map((path) =>
-      call("ssh_read_file", { ...read(path), ...acknowledgement(recovered.text) })));
+      call("ssh_read_file", { ...read(path) })));
     expect(results).toEqual(["     1\ta", "     1\tb", "     1\tc"]);
   });
 
-  test("a conditional read cannot reuse a confirmation after a rule changes back to its old text", async () => {
+  test("a conditional read cannot reuse display history after a rule changes back to its old text", async () => {
     const root = await project({ "AGENTS.md": "Version A\n", "data.txt": "contents\n" });
     const opened = await open(root);
     const args = { workspace_id: opened.id, file_path: "data.txt" };
-    const a = acknowledgement(opened.text);
-    expect(await call("ssh_read_file", { ...args, ...a })).toContain("contents");
+    expect(opened.text).toContain("Version A");
+    expect(await call("ssh_read_file", args)).toContain("contents");
     expect(await call("ssh_read_file", args)).toContain("contents");
     await writeFile(join(root, "AGENTS.md"), "Version B\n");
     await pausedAccess(client, "ssh_read_file", args, "Version B");
     await writeFile(join(root, "AGENTS.md"), "Version A\n");
-    const review = await pausedAccess(client, "ssh_read_file", { ...args, ...a }, "Version A");
-    expect(acknowledgement(review)).not.toEqual(a);
-    expect(await call("ssh_read_file", { ...args, ...acknowledgement(review) })).toContain("contents");
+    const review = await pausedAccess(client, "ssh_read_file", args, "Version A");
+    expect(review).not.toContain("Version B");
+    expect(await call("ssh_read_file", args)).toContain("contents");
   });
 
   test("workspace inspections and worker admission share the connection's 64 waiting slots", async () => {
@@ -331,7 +302,7 @@ describe("workspace context and instruction delivery", () => {
     }
   }, 10000);
 
-  test("open and Bash receipts can be combined and never confirm a rule omitted from those responses", async () => {
+  test("open and Bash display rules for subsequent reads and recovery redisplays the applicable rules", async () => {
     const root = await project({ "AGENTS.md": "Root guidance.\n", "docs/AGENTS.md": "Docs guidance.\n", "docs/page": "page" });
     const first = await open(root);
     const read = { workspace_id: first.id, file_path: "docs/page" };
@@ -339,29 +310,25 @@ describe("workspace context and instruction delivery", () => {
     const docs = await call("ssh_bash", bash);
     expect(docs).toContain("Docs guidance.");
     expect(docs).not.toContain("Root guidance.");
-    const missing = await pausedAccess(client, "ssh_read_file", { ...read, ...acknowledgement(docs) }, "Root guidance.");
-    expect(missing).not.toContain("Docs guidance.");
+    expect(await call("ssh_read_file", read)).toBe("     1\tpage");
     const reset = await open(root, true);
-    const current = await call("ssh_bash", bash);
-    const receipts = [reset.text, current].flatMap(text => acknowledgement(text).workspace_rules_ack);
-    expect(await call("ssh_read_file", { ...read, workspace_rules_ack: receipts })).toBe("     1\tpage");
+    expect(reset.text).toContain("Root guidance.");
+    expect(reset.text).not.toContain("Docs guidance.");
+    const nested = await pausedAccess(client, "ssh_read_file", read, "Docs guidance.");
+    expect(nested).not.toContain("Root guidance.");
+    expect(await call("ssh_read_file", read)).toBe("     1\tpage");
   });
 
-  test("a multi-rule response can confirm a root file and later confirm its subdirectory", async () => {
+  test("displayed nested rules are remembered across reads in other directories", async () => {
     const root = await project({ "AGENTS.md": "Project rule.\n", "README.md": "readme",
       "docs/AGENTS.md": "Docs rule.\n", "docs/guide.md": "guide" });
     const opened = await open(root);
     const read = (file_path: string) => ({ workspace_id: opened.id, file_path });
     const guide = read("docs/guide.md");
     const first = await pausedAccess(client, "ssh_read_file", guide, "Docs rule.");
-    const ack = acknowledgement(first);
-    expect(Array.isArray(ack.workspace_rules_ack)).toBe(true);
-    expect(ack.workspace_rules_ack).toHaveLength(2);
-    expect(ack.workspace_rules_ack).toEqual(expect.arrayContaining([acknowledgement(opened.text).workspace_rules_ack]));
-    expect(await call("ssh_read_file", { ...read("README.md"), ...ack })).toEndWith("\treadme");
-    const outstanding = await pausedAccess(client, "ssh_read_file", guide, "Docs rule.");
-    expect(outstanding).not.toContain("Project rule.");
-    expect(await call("ssh_read_file", { ...guide, ...ack })).toEndWith("\tguide");
+    expect(first).not.toContain("Project rule.");
+    expect(await call("ssh_read_file", read("README.md"))).toEndWith("\treadme");
+    expect(await call("ssh_read_file", guide)).toEndWith("\tguide");
   });
 
   test("a late command keeps its output without redisplaying superseded instructions", async () => {
@@ -378,8 +345,8 @@ describe("workspace context and instruction delivery", () => {
       expect(await Bun.file(started).exists()).toBe(true);
       await writeFile(join(root, "docs/AGENTS.md"), "Use sentence case.\n");
       const read = { workspace_id: id, file_path: "docs/page" };
-      const updated = await pausedAccess(client, "ssh_read_file", read, "Use sentence case.");
-      expect(await call("ssh_read_file", { ...read, ...acknowledgement(updated) })).toEndWith("\tpage");
+      await pausedAccess(client, "ssh_read_file", read, "Use sentence case.");
+      expect(await call("ssh_read_file", read)).toEndWith("\tpage");
     } finally {
       await writeFile(release, "ready");
     }
@@ -387,27 +354,27 @@ describe("workspace context and instruction delivery", () => {
     expect(await call("ssh_bash", { ...bash, command: "printf done" })).toBe("done");
   }, 15000);
 
-  test("line ending changes retain the receipt, and clearing an active rule reports its removal once", async () => {
+  test("line ending changes preserve display history, and clearing an active rule reports its removal once", async () => {
     const root = await project({ "AGENTS.md": "Root guidance.\n", "docs/AGENTS.md": "   \n", "docs/page": "page" });
     const opened = await open(root);
     const read = { workspace_id: opened.id, file_path: "docs/page" };
     await writeFile(join(root, "AGENTS.md"), "Root guidance.\r\n");
-    expect(await call("ssh_read_file", { ...read, ...acknowledgement(opened.text) })).toEndWith("\tpage");
+    expect(await call("ssh_read_file", read)).toEndWith("\tpage");
     await writeFile(join(root, "AGENTS.md"), "\r\n");
     const removed = await open(root);
     expect(removed.text).toContain("Project instructions removed:");
-    expect(await call("ssh_read_file", { ...read, ...acknowledgement(removed.text) })).toEndWith("\tpage");
+    expect(await call("ssh_read_file", read)).toEndWith("\tpage");
     expect(await call("ssh_read_file", read)).toEndWith("\tpage");
   });
 
-  test("a receipt from one file confirms the same rule on a sibling download", async () => {
+  test("a rule shown on a read also covers its sibling download", async () => {
     const root = await project({ "src/AGENTS.md": "Review the source directory.\n", "src/one": "first", "src/two": "second" });
     const { id } = await open(root);
     const one = { workspace_id: id, file_path: "src/one" };
     const two = { workspace_id: id, file_path: "src/two" };
-    const first = await pausedAccess(client, "ssh_read_file", one, "Review the source directory.");
-    const localPath = join(fixture.transfers, "sibling-acknowledged.txt");
-    await call("ssh_download", { workspace_id: id, remotePath: two.file_path, localPath, ...acknowledgement(first) });
+    await pausedAccess(client, "ssh_read_file", one, "Review the source directory.");
+    const localPath = join(fixture.transfers, "sibling-download.txt");
+    await call("ssh_download", { workspace_id: id, remotePath: two.file_path, localPath });
     expect(await readFile(localPath, "utf8")).toBe("second");
     expect(await call("ssh_read_file", one)).toBe("     1\tfirst");
   });
@@ -423,26 +390,26 @@ describe("workspace context and instruction delivery", () => {
     expect(first).not.toContain("Catalog must not repeat on reads.");
     const reopened = await open(root);
     expect(reopened.id).toBe(opened.id);
-    expect(reopened.text).toContain("Root rule.\n");
+    expect(reopened.text).not.toContain("Root rule.\n");
     expect(reopened.text).not.toContain("Nested rule.\n");
     expect(reopened.text).toContain("Catalog must not repeat on reads.");
-    expect(await call("ssh_read_file", { ...args, ...acknowledgement(first) })).toBe("     1\tbefore");
+    expect(await call("ssh_read_file", args)).toBe("     1\tbefore");
     const refreshed = await open(root);
     expect(refreshed.text).not.toContain("Root rule.\n");
     expect(refreshed.text).not.toContain("workspace_rules_ack:");
     expect(await call("ssh_read_file", args)).toBe("     1\tbefore");
 
     await writeFile(join(root, "src/AGENTS.md"), "Changed nested rule.\n");
-    const changed = await pausedAccess(client, "ssh_read_file", { ...args, ...acknowledgement(first) }, "Changed nested rule.\n");
+    const changed = await pausedAccess(client, "ssh_read_file", args, "Changed nested rule.\n");
     expect(changed).toContain("Previously shown guidance changed.");
     expect(changed).not.toContain("Root rule.\n");
     expect(changed).not.toContain("Nested rule.\n");
 
     await unlink(join(root, "src/AGENTS.md"));
-    const removed = await pausedAccess(client, "ssh_read_file", { ...args, ...acknowledgement(changed) },
+    const removed = await pausedAccess(client, "ssh_read_file", args,
       `Project instructions removed: ${root}/src/AGENTS.md\nScope: ${root}/src`);
     expect(removed).not.toContain("Changed nested rule.\n");
-    expect(await call("ssh_read_file", { ...args, ...acknowledgement(removed) })).toBe("     1\tbefore");
+    expect(await call("ssh_read_file", args)).toBe("     1\tbefore");
     await call("ssh_edit_file", { workspace_id: opened.id, file_path: "src/value.txt", old_string: "before", new_string: "after" });
   });
 
@@ -451,8 +418,8 @@ describe("workspace context and instruction delivery", () => {
       const root = await project({ "src/AGENTS.md": "Guidance that must reach the response.\n", "src/binary.txt": "\0binary" });
       const { id } = await open(root);
       const target = { workspace_id: id, file_path: "src/" + file };
-      const review = await pausedAccess(client, "ssh_read_file", target, "Guidance that must reach the response.\n");
-      const failed = await call("ssh_read_file", { ...target, ...acknowledgement(review) }, true);
+      await pausedAccess(client, "ssh_read_file", target, "Guidance that must reach the response.\n");
+      const failed = await call("ssh_read_file", target, true);
       expect(failed).toMatch(file === "missing.txt" ? /no such file/i : /binary/i);
       expect(failed).not.toContain("Guidance that must reach the response.");
       const args = { workspace_id: id, file_path: "src/new.txt", content: "written" };
@@ -518,9 +485,9 @@ describe("workspace context and instruction delivery", () => {
       const hook = spyOn(operationText, "readText").mockImplementation(() => { throw new Error("formatter fixture failure"); });
       const args = { workspace_id: id, file_path: "src/value.txt" };
       try {
-        const review = await pausedAccess(peer, "ssh_read_file", args, "Formatter delivery rule.\n");
+        await pausedAccess(peer, "ssh_read_file", args, "Formatter delivery rule.\n");
         expect(hook).not.toHaveBeenCalled();
-        const failed = await textCall(peer, "ssh_read_file", { ...args, ...acknowledgement(review) }, true);
+        const failed = await textCall(peer, "ssh_read_file", args, true);
         expect(failed).toContain("formatter fixture failure");
         expect(failed).not.toContain("Formatter delivery rule.");
         expect(hook).toHaveBeenCalledTimes(1);
@@ -599,9 +566,9 @@ describe("workspace context and instruction delivery", () => {
           size: image.data.length / 4 * 3, sha256: revision };
       });
       try {
-        const review = await pausedAccess(peer, "ssh_read_file", args, "图片规则仍需交付。\n");
+        await pausedAccess(peer, "ssh_read_file", args, "图片规则仍需交付。\n");
         expect(hook.mock.calls.some((request) => request[1] === "read")).toBe(false);
-        const fits = await peer.callTool({ name: "ssh_read_file", arguments: { ...args, ...acknowledgement(review) } });
+        const fits = await peer.callTool({ name: "ssh_read_file", arguments: args });
         expect(Boolean(fits.isError)).toBe(false);
         expect(fits.content).toHaveLength(1);
         const returned = fits.content[0];
@@ -627,14 +594,13 @@ describe("workspace context and instruction delivery", () => {
     const root = await project({ "AGENTS.md": "Original root rule.\n", "src/value.txt": "before\n" });
     const { id } = await open(root);
     const read = { workspace_id: id, file_path: "src/value.txt" };
-    const original = await pausedAccess(client, "ssh_read_file", read, "Original root rule.\n");
-    await call("ssh_read_file", { ...read, ...acknowledgement(original) });
+    await call("ssh_read_file", read);
     await writeFile(join(root, "AGENTS.md"), "Changed root rule.\n");
     const edit = { workspace_id: id, file_path: "src/value.txt", old_string: "before", new_string: "after" };
     const review = await call("ssh_edit_file", edit, true);
     expect(review).toContain("Changed root rule.\n");
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("before\n");
-    const edited = await call("ssh_edit_file", { ...edit, ...acknowledgement(review) });
+    const edited = await call("ssh_edit_file", edit);
     expect(edited).toContain(`The file ${root}/src/value.txt has been updated successfully.`);
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("after\n");
     expect(await call("ssh_bash", { workspace_id: id, command: "pwd" })).toBe(root + "\n");
@@ -642,9 +608,7 @@ describe("workspace context and instruction delivery", () => {
     const changed = await call("ssh_bash", { workspace_id: id, command: "printf side-effect > root-effect" });
     expect(changed).toContain("Changed command rule.\n");
     expect(await readFile(join(root, "root-effect"), "utf8")).toBe("side-effect");
-    const afterBash = await pausedAccess(client, "ssh_read_file", read, "Changed command rule.\n");
-    expect(afterBash).not.toContain("     1\tafter");
-    await call("ssh_read_file", { ...read, ...acknowledgement(afterBash) });
+    expect(await call("ssh_read_file", read)).toBe("     1\tafter");
     expect(await call("ssh_bash", { workspace_id: id, command: "pwd" })).toBe(root + "\n");
     await writeFile(join(root, "src/AGENTS.md"), "New nested rule.\n");
     const bash = { workspace_id: id, cwd: "src", command: "printf side-effect >> nested-effects" };
@@ -716,7 +680,7 @@ describe("workspace context and instruction delivery", () => {
     const review = await call("ssh_edit_file", edit, true);
     expect(review).toStartWith("Error: WORKSPACE_RULES_CHANGED\n");
     expect(review).toContain("Read code before replacing it.\n");
-    const failed = await call("ssh_edit_file", { ...edit, ...acknowledgement(review) }, true);
+    const failed = await call("ssh_edit_file", edit, true);
     expect(failed).toStartWith("Error: FILE_NOT_READ\n");
     expect(failed).not.toContain("Read code before replacing it.");
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("before\n");
@@ -731,14 +695,14 @@ describe("workspace context and instruction delivery", () => {
     await symlink(join(root, "src"), join(root, "alias"));
     const { id } = await open(root);
     const args = { workspace_id: id, file_path: "alias/value.txt" };
-    const linked = await pausedAccess(client, "ssh_read_file", args, `Project instructions: ${root}/src/AGENTS.md\nScope: ${root}/src\n`);
-    expect(await call("ssh_read_file", { ...args, ...acknowledgement(linked) })).toBe("     1\tbefore");
+    await pausedAccess(client, "ssh_read_file", args, `Project instructions: ${root}/src/AGENTS.md\nScope: ${root}/src\n`);
+    expect(await call("ssh_read_file", args)).toBe("     1\tbefore");
     await unlink(join(root, "src/AGENTS.md"));
     const edit = { workspace_id: id, file_path: "alias/value.txt", old_string: "before", new_string: "after" };
     const removed = await call("ssh_edit_file", edit, true);
     expect(removed).toContain(`Project instructions removed: ${root}/src/AGENTS.md\nScope: ${root}/src`);
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("before\n");
-    await call("ssh_edit_file", { ...edit, ...acknowledgement(removed) });
+    await call("ssh_edit_file", edit);
     expect(await readFile(join(root, "src/value.txt"), "utf8")).toBe("after\n");
     await writeFile(join(root, "src/value.txt"), "outside update\n");
     await call("ssh_read_file", { workspace_id: id, file_path: join(root, "src/value.txt") });
@@ -753,8 +717,8 @@ describe("workspace context and instruction delivery", () => {
     const { id } = await open(root);
     const scope = { workspace_id: id };
     const file_path = "alias/next/value";
-    const intermediate = await pausedAccess(client, "ssh_read_file", { ...scope, file_path }, "Review intermediate files.");
-    await call("ssh_read_file", { ...scope, file_path, ...acknowledgement(intermediate) });
+    await pausedAccess(client, "ssh_read_file", { ...scope, file_path }, "Review intermediate files.");
+    await call("ssh_read_file", { ...scope, file_path });
     await unlink(join(root, "middle/AGENTS.md"));
     // Direct access to the same file does not traverse the intermediate directory.
     expect(await call("ssh_read_file", { ...scope, file_path: "final/value" })).not.toContain("instructions removed");
@@ -762,7 +726,7 @@ describe("workspace context and instruction delivery", () => {
     const paused = await call("ssh_edit_file", edit, true);
     expect(paused).toContain(`Project instructions removed: ${root}/middle/AGENTS.md`);
     expect(await readFile(join(root, "final/value"), "utf8")).toBe("first");
-    expect(await call("ssh_edit_file", { ...edit, ...acknowledgement(paused) })).not.toContain("instructions removed");
+    expect(await call("ssh_edit_file", edit)).not.toContain("instructions removed");
     expect(await readFile(join(root, "final/value"), "utf8")).toBe("second");
   });
 });
@@ -774,18 +738,17 @@ describe("workspace skills and operation boundaries", () => {
     const first = await open(firstRoot);
     const second = await open(secondRoot);
     expect(second.id).not.toBe(first.id);
-    const firstReview = await pausedAccess(client, "ssh_read_file", { workspace_id: first.id, file_path: "src/value.txt" }, "First source rules.\n");
+    await pausedAccess(client, "ssh_read_file", { workspace_id: first.id, file_path: "src/value.txt" }, "First source rules.\n");
     expect(await call("ssh_read_file", { connection_id: connectionId, file_path: join(secondRoot, "src/value.txt") })).toBe("     1\tsecond");
     const secondArgs = { workspace_id: second.id, file_path: "src/new.txt", content: "second only" };
-    const secondWrite = await call("ssh_write_file", { ...secondArgs, ...acknowledgement(firstReview) }, true);
+    const secondWrite = await call("ssh_write_file", secondArgs, true);
     expect(secondWrite).toContain("WORKSPACE_RULES_CHANGED");
     expect(secondWrite).toContain("Second source rules.\n");
     expect(secondWrite).not.toContain("First source rules.");
     expect(await stat(join(secondRoot, "src/new.txt")).catch(() => null)).toBeNull();
-    await call("ssh_write_file", { ...secondArgs, ...acknowledgement(secondWrite) });
+    await call("ssh_write_file", secondArgs);
     const firstArgs = { workspace_id: first.id, file_path: "src/new.txt", content: "first only" };
-    const firstWrite = await call("ssh_write_file", firstArgs, true);
-    expect(await call("ssh_write_file", { ...firstArgs, ...acknowledgement(firstWrite) })).not.toContain("First source rules.");
+    expect(await call("ssh_write_file", firstArgs)).not.toContain("First source rules.");
     expect(await readFile(join(firstRoot, "src/new.txt"), "utf8")).toBe("first only");
     expect(await readFile(join(secondRoot, "src/new.txt"), "utf8")).toBe("second only");
     expect(await call("ssh_bash", { workspace_id: first.id, command: "pwd" })).toBe(firstRoot + "\n");
@@ -872,7 +835,7 @@ describe("workspace skills and operation boundaries", () => {
     expect(paused).toContain("Review new assets.");
     expect(await call("ssh_task_list", {})).toBe(tasksBefore);
     expect(await stat(join(root, "assets/data.bin")).catch(() => null)).toBeNull();
-    const failed = await call("ssh_upload", { ...args, ...acknowledgement(paused) }, true);
+    const failed = await call("ssh_upload", args, true);
     expect(failed).not.toContain("Review new assets.");
     const bytes = Buffer.from([0, 1, 2, 128, 255]);
     await writeFile(localPath, bytes);
@@ -890,9 +853,8 @@ describe("workspace skills and operation boundaries", () => {
     const refresh = { workspace_id: id, localPath: downloaded, remotePath: "data.bin", cwd: "assets", overwrite: true };
     await writeFile(downloaded, "original local file");
     await pausedAccess(client, "ssh_download", { ...refresh, wait_seconds: 0 }, "Download revised assets carefully.\n");
-    const revised = await pausedAccess(client, "ssh_download", refresh, "Download revised assets carefully.\n");
     expect(await readFile(downloaded, "utf8")).toBe("original local file");
-    const background = await call("ssh_download", { ...refresh, ...acknowledgement(revised), wait_seconds: 0 });
+    const background = await call("ssh_download", { ...refresh, wait_seconds: 0 });
     const task_id = /^Task: (task_[a-f0-9]{8})/m.exec(background)?.[1];
     expect(task_id).toBeDefined();
     const finished = await call("ssh_task_output", { task_id, wait_seconds: -1 });
@@ -901,10 +863,10 @@ describe("workspace skills and operation boundaries", () => {
     expect(await readFile(downloaded)).toEqual(bytes);
     await unlink(join(root, "assets/AGENTS.md"));
     const freshPath = join(fixture.transfers, "workspace-new-download", "data.bin");
-    const removed = await pausedAccess(client, "ssh_download", { ...refresh, localPath: freshPath, ...acknowledgement(revised) },
+    await pausedAccess(client, "ssh_download", { ...refresh, localPath: freshPath },
       `Project instructions removed: ${root}/assets/AGENTS.md\nScope: ${root}/assets`);
     expect(await stat(dirname(freshPath)).catch(() => null)).toBeNull();
-    await call("ssh_download", { ...refresh, localPath: freshPath, ...acknowledgement(removed) });
+    await call("ssh_download", { ...refresh, localPath: freshPath });
     expect(await readFile(freshPath)).toEqual(bytes);
     expect(await call("ssh_bash", { workspace_id: id, cwd: "assets", command: "pwd" })).toBe(join(root, "assets") + "\n");
     const escaped = join(fixture.workspace, "escaped-upload.bin");
@@ -925,8 +887,7 @@ describe("workspace skills and operation boundaries", () => {
       const scope = { workspace_id: workspaceId(opened) };
       expect(await textCall(peer, "ssh_bash", { ...scope, cwd: "src", command: "pwd" })).toContain("Old rule.\n");
       const read = { ...scope, file_path: "src/sub/read.txt" };
-      const oldRule = await pausedAccess(peer, "ssh_read_file", read, "Old rule.\n");
-      await textCall(peer, "ssh_read_file", { ...read, ...acknowledgement(oldRule) });
+      await textCall(peer, "ssh_read_file", read);
       await unlink(join(root, "src/AGENTS.md"));
       await writeFile(join(root, "src/sub/AGENTS.md"), "Superseded rule.\n");
       const removed = `Project instructions removed: ${root}/src/AGENTS.md\nScope: ${root}/src`;
@@ -950,12 +911,12 @@ describe("workspace skills and operation boundaries", () => {
         await writeFile(join(root, "src/sub/AGENTS.md"), "New rule.\n");
         const newer = await pausedAccess(peer, "ssh_read_file", read, "New rule.\n");
         expect(newer).toContain(removed);
-        expect(await textCall(peer, "ssh_read_file", { ...read, ...acknowledgement(newer) })).toBe("     1\treport");
+        expect(await textCall(peer, "ssh_read_file", read)).toBe("     1\treport");
         release.resolve();
         const delayed = await first;
         expect(delayed).toContain(removed);
         expect(delayed).not.toContain("Superseded rule.");
-        acknowledgement(delayed);
+        expect(delayed).not.toContain("workspace_rules_ack");
       } finally { release.resolve(); hook.mockRestore(); }
       expect(await stat(dirname(localPath)).catch(() => null)).toBeNull();
       const missing = await textCall(peer, "ssh_download", download, true);
@@ -1123,8 +1084,8 @@ describe("remote development lifecycle", () => {
       }
       expect(await textCall(peer, "ssh_workspace_open", { connection_id: connected.slice("Connection: ".length), path: root }, true)).toContain("transport byte budget");
       const args = { workspace_id: id, file_path: "src/value.txt", limit: 1 };
-      const review = await pausedAccess(peer, "ssh_read_file", args, "Source rule.\n");
-      const first = await textCall(peer, "ssh_read_file", { ...args, ...acknowledgement(review) });
+      await pausedAccess(peer, "ssh_read_file", args, "Source rule.\n");
+      const first = await textCall(peer, "ssh_read_file", args);
       expect(first).not.toContain("Source rule.\n");
       expect(first).toContain("Use offset=2 to continue.");
       expect(first).not.toContain("Root rule.\n");
@@ -1202,8 +1163,8 @@ describe("remote development lifecycle", () => {
     expect(opened.text).toContain(`Git root: ${root}; branch: main`);
     expect(opened.text).toContain("user-notes.txt");
     const read = { workspace_id: opened.id, file_path: "src/message.txt" };
-    const review = await pausedAccess(client, "ssh_read_file", read, "Keep the message on one line.\n");
-    expect(await call("ssh_read_file", { ...read, ...acknowledgement(review) })).toStartWith("     1\tbefore");
+    await pausedAccess(client, "ssh_read_file", read, "Keep the message on one line.\n");
+    expect(await call("ssh_read_file", read)).toStartWith("     1\tbefore");
     await call("ssh_edit_file", { workspace_id: opened.id, file_path: "src/message.txt", old_string: "before", new_string: "after" });
     expect(await call("ssh_bash", { workspace_id: opened.id, command: "bash scripts/check.sh" })).toBe("checks passed\n");
     const diff = await call("ssh_bash", { workspace_id: opened.id, command: "git diff --check && git diff -- src/message.txt" });
@@ -1284,7 +1245,7 @@ describe("bounded workspace state", () => {
     transport.rules = [rule("/project", "root A")];
     const id = "00000001";
     const opened = await manager.open(id, "/project", []);
-    const receipt = manager.guidance(opened).token!;
+    expect(manager.guidance(opened).updated).toEqual(transport.rules);
     manager.delivered(opened);
     const scope = { workspace_id: opened.workspace_id };
     const path = "/project/value";
@@ -1305,7 +1266,7 @@ describe("bounded workspace state", () => {
       return op === "workspace_read" ? { ...data, read_condition: condition } : data;
     });
     try {
-      expect(manager.reviewGuidance(await manager.prepare(scope, path, undefined, read), receipt)).toBeUndefined();
+      expect(manager.reviewGuidance(await manager.prepare(scope, path, undefined, read))).toBeUndefined();
       const reading = manager.prepare(scope, path, undefined, read);
       await entered.promise;
       const controller = new AbortController();
@@ -1321,7 +1282,7 @@ describe("bounded workspace state", () => {
       manager.delivered(await reset);
       const afterReset = await manager.prepare(scope, path, undefined, read);
       expect(afterReset.file).toBeUndefined();
-      expect(manager.reviewGuidance(afterReset, receipt)?.updated).toEqual(transport.rules);
+      expect(manager.reviewGuidance(afterReset)).toBeUndefined();
     } finally {
       release.resolve();
       hook.mockRestore();
@@ -1364,7 +1325,7 @@ describe("bounded workspace state", () => {
     }
   });
 
-  test("open and Bash can display all rules while files still require an explicit, scoped receipt", async () => {
+  test("open and Bash deliveries are scoped to the workspace and explicit recovery resets nested rules", async () => {
     const transport = new ContextTransport();
     const manager = new WorkspaceManager(transport);
     const root = rule("/project", "Root rule");
@@ -1377,65 +1338,47 @@ describe("bounded workspace state", () => {
     expect(manager.guidance(bash.context!).updated).toEqual([nested]);
     manager.delivered(bash.context!);
     const target = "src/file";
-    const file = await manager.prepare(scope, target);
-    const review = manager.reviewGuidance(file)!;
-    expect(review.updated).toEqual([root, nested]);
-    expect(Array.isArray(review.token)).toBe(true);
-    expect(review.token).toHaveLength(2);
-    manager.delivered(file.context!);
-    expect(manager.reviewGuidance(await manager.prepare(scope, target))).toEqual(review);
-    const sibling = manager.reviewGuidance(await manager.prepare(scope, "src/other"))!;
-    expect(sibling.token).toEqual(review.token);
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/other"), review.token)).toBeUndefined();
+    expect(manager.reviewGuidance(await manager.prepare(scope, target))).toBeUndefined();
+    expect(manager.reviewGuidance(await manager.prepare(scope, "src/other"))).toBeUndefined();
     const other = await manager.open("00000001", "/project", ["/shared"]);
     manager.delivered(other);
-    const wrongWorkspace = manager.reviewGuidance(await manager.prepare({ workspace_id: other.workspace_id }, target), review.token)!;
-    expect(wrongWorkspace.token).not.toEqual(review.token);
-    expect(wrongWorkspace.updated).toEqual([root, nested]);
-    expect(manager.reviewGuidance(await manager.prepare(scope, target), review.token)).toBeUndefined();
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/other"))).toBeUndefined();
-    expect(manager.reviewGuidance(await manager.prepare(scope, target), wrongWorkspace.token)).toBeUndefined();
-    manager.delivered(await manager.open("00000001", "/project", [], { rereadRules: true }));
-    const reopened = manager.reviewGuidance(await manager.prepare(scope, target), review.token)!;
-    expect(reopened.token).not.toEqual(review.token);
-    expect(reopened.updated).toEqual([root, nested]);
+    const separate = manager.reviewGuidance(await manager.prepare({ workspace_id: other.workspace_id }, target))!;
+    expect(separate.updated).toEqual([nested]);
+    expect(manager.reviewGuidance(await manager.prepare(scope, target))).toBeUndefined();
+    const reopened = await manager.open("00000001", "/project", [], { rereadRules: true });
+    expect(manager.guidance(reopened).updated).toEqual([root]);
+    manager.delivered(reopened);
+    expect(manager.reviewGuidance(await manager.prepare(scope, target))?.updated).toEqual([nested]);
   });
 
-  test("a displayed rule removed before acknowledgment requires a fresh receipt even if the original bytes return", async () => {
+  test("removing and restoring the same rule displays each transition once", async () => {
     const transport = new ContextTransport();
     const manager = new WorkspaceManager(transport);
     const opened = await manager.open("00000001", "/project", []);
     manager.delivered(opened);
     const scope = { workspace_id: opened.workspace_id };
-    async function present(ack?: RuleAcknowledgment) {
+    async function present() {
       const file = await manager.prepare(scope, "src/file");
-      const review = manager.reviewGuidance(file, ack);
+      const review = manager.reviewGuidance(file);
       if (review) manager.delivered(file.context!);
       return review;
     }
     const original = rule("/project/src", "Original");
     transport.rules = [original];
-    const first = (await present())!;
+    expect((await present())?.updated).toEqual([original]);
     transport.rules = [];
-    const removed = (await present(first.token))!;
+    const removed = (await present())!;
     expect(removed.updated).toEqual([]);
     expect(removed.removed).toEqual([{ path: original.path, scope: original.scope }]);
-    expect(removed.token).not.toBe(first.token);
-    expect(await present(first.token)).toEqual(removed);
-    expect(await present(removed.token)).toBeUndefined();
+    expect(await present()).toBeUndefined();
     transport.rules = [original];
-    const restored = (await present(first.token))!;
-    expect(restored.updated).toEqual([original]);
-    expect(restored.token).not.toBe(first.token);
+    expect((await present())?.updated).toEqual([original]);
     transport.rules = [rule("/project/src", "Revised")];
-    const revised = (await present(restored.token))!;
-    expect(revised.updated).toEqual(transport.rules);
-    expect(revised.token).not.toBe(restored.token);
-    expect(await present(revised.token)).toBeUndefined();
+    expect((await present())?.updated).toEqual(transport.rules);
     expect(await present()).toBeUndefined();
   });
 
-  test("a late Bash delivery leaves a newer explicit file confirmation intact", async () => {
+  test("a late Bash delivery preserves the current displayed file rule", async () => {
     const transport = new ContextTransport();
     const manager = new WorkspaceManager(transport);
     const opened = await manager.open("00000001", "/project", []);
@@ -1445,15 +1388,15 @@ describe("bounded workspace state", () => {
     const bash = await manager.prepare(scope, "src");
     transport.rules = [rule("/project/src", "Current rule")];
     const file = await manager.prepare(scope, "src/file");
-    const review = manager.reviewGuidance(file)!;
+    expect(manager.reviewGuidance(file)?.updated).toEqual(transport.rules);
     manager.delivered(file.context!);
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"), review.token)).toBeUndefined();
+    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"))).toBeUndefined();
     expect(manager.guidance(bash.context!)).toEqual({ updated: [], removed: [] });
     manager.delivered(bash.context!);
     expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"))).toBeUndefined();
   });
 
-  test("file accesses already in progress return the full review even if another access confirms it first", async () => {
+  test("file accesses already in progress return the full review even if another access displays it first", async () => {
     const transport = new ContextTransport();
     const manager = new WorkspaceManager(transport);
     const opened = await manager.open("00000001", "/project", []);
@@ -1466,7 +1409,7 @@ describe("bounded workspace state", () => {
     const review = manager.reviewGuidance(reading)!;
     expect(review).toMatchObject(pending);
     manager.delivered(reading.context!);
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/read"), review.token)).toBeUndefined();
+    expect(manager.reviewGuidance(await manager.prepare(scope, "src/read"))).toBeUndefined();
     const prepared = await downloading;
     expect(manager.reviewGuidance(prepared)).toMatchObject(pending);
     const retry = await manager.prepare(scope, "src/download");
@@ -1477,7 +1420,7 @@ describe("bounded workspace state", () => {
     expect(() => manager.reviewGuidance(retry)).toThrow(expect.objectContaining({ code: "WORKSPACE_RULES_RETRY" }));
   });
 
-  test("a rule deleted after preparation cannot be returned or acknowledged again by the old file access", async () => {
+  test("a rule deleted after preparation cannot be returned or recorded again by the old file access", async () => {
     const transport = new ContextTransport();
     const manager = new WorkspaceManager(transport);
     const opened = await manager.open("00000001", "/project", []);
@@ -1485,7 +1428,7 @@ describe("bounded workspace state", () => {
     const scope = { workspace_id: opened.workspace_id };
     transport.rules = [rule("/project/src", "Original rule")];
     const original = await manager.prepare(scope, "src/file");
-    const oldReceipt = manager.reviewGuidance(original)!.token;
+    expect(manager.reviewGuidance(original)?.updated).toEqual(transport.rules);
     manager.delivered(original.context!);
     const delayed = await manager.prepare(scope, "src/file");
     transport.rules = [];
@@ -1493,10 +1436,8 @@ describe("bounded workspace state", () => {
     const review = manager.reviewGuidance(removed)!;
     expect(review.removed).toEqual([{ path: "/project/src/AGENTS.md", scope: "/project/src" }]);
     manager.delivered(removed.context!);
-    expect(() => manager.reviewGuidance(delayed, oldReceipt)).toThrow(expect.objectContaining({ code: "WORKSPACE_RULES_RETRY" }));
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"), oldReceipt)).toEqual(review);
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"))).toEqual(review);
-    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"), review.token)).toBeUndefined();
+    expect(() => manager.reviewGuidance(delayed)).toThrow(expect.objectContaining({ code: "WORKSPACE_RULES_RETRY" }));
+    expect(manager.reviewGuidance(await manager.prepare(scope, "src/file"))).toBeUndefined();
   });
 
   test("first reads in independent directories each inspect once and return their own pending rule", async () => {
@@ -1556,8 +1497,7 @@ describe("bounded workspace state", () => {
         else expect(await attempt).toMatchObject({ updated: [], removed: [{ path: "/project/src/AGENTS.md", scope: "/project/src" }] });
         expect(inspections).toBe(2);
       } finally { hook.mockRestore(); }
-      const review = manager.reviewGuidance(await manager.prepare(scope, "src/delayed"))!;
-      expect(manager.reviewGuidance(await manager.prepare(scope, "src/delayed"), review.token)).toBeUndefined();
+      expect(manager.reviewGuidance(await manager.prepare(scope, "src/delayed"))).toBeUndefined();
     });
   }
 
@@ -1726,13 +1666,13 @@ describe("bounded workspace state", () => {
     expect((await manager.open("00000001", "/project", [])).root).toBe("/project");
   });
 
-  test("rejects conflicting or out-of-scope rule sources without displacing a valid receipt", async () => {
+  test("rejects conflicting or out-of-scope rule sources without displacing previously displayed rules", async () => {
     const transport = new ContextTransport();
     const root = rule("/project", "Root rule");
     transport.rules = [root];
     const manager = new WorkspaceManager(transport);
     const opened = await manager.open("00000001", "/project", []);
-    const receipt = manager.guidance(opened).token!;
+    expect(manager.guidance(opened).updated).toEqual(transport.rules);
     manager.delivered(opened);
     const scope = { workspace_id: opened.workspace_id };
     const valid = await transport.run("00000001", "workspace_context", { paths: ["/project/file"] });
@@ -1743,7 +1683,7 @@ describe("bounded workspace state", () => {
         await expect(manager.prepare(scope, "/project/file")).rejects.toMatchObject({ code: "REMOTE_OPERATION_FAILED" });
       } finally { invalid.mockRestore(); }
     }
-    expect(manager.reviewGuidance(await manager.prepare(scope, "/project/file"), receipt)).toBeUndefined();
+    expect(manager.reviewGuidance(await manager.prepare(scope, "/project/file"))).toBeUndefined();
   });
 
   test("retired transport records do not prevent opening a new workspace", async () => {
@@ -1866,7 +1806,7 @@ describe("bounded workspace state", () => {
       const notice = manager.guidance(reopened);
       expect(notice.updated).toEqual([root]);
       manager.delivered(reopened);
-      expect(manager.reviewGuidance(await manager.prepare(scope, "/project/file"), notice.token)).toBeUndefined();
+      expect(manager.reviewGuidance(await manager.prepare(scope, "/project/file"))).toBeUndefined();
     });
   }
 

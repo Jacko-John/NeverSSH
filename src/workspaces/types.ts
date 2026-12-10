@@ -27,9 +27,8 @@ export type InstructionDelta = {
   updated: Instruction[];
   removed: Pick<Instruction, "path" | "scope">[];
 };
-export type RuleAcknowledgment = string | readonly string[];
-export type InstructionNotice = InstructionDelta & { token?: RuleAcknowledgment };
-export type InstructionReview = InstructionDelta & { token: RuleAcknowledgment; changed: boolean; legacyRetryCode?: string };
+export type InstructionReview = InstructionDelta & { changed: boolean };
+export type LocalProfile = { instructions: string | null; skills: SkillSummary[]; warnings: string[] };
 export type WorkspaceRead = {
   args: { requestedPath: string; startLine?: number | undefined; lineCount?: number | undefined };
   observe: () => number;
@@ -38,7 +37,7 @@ export type PreparedScope = {
   connectionId: string; path: string; context?: WorkspaceContext; file?: { value: RemoteResult; observation: number };
 };
 export type SkillRead = {
-  workspace_id: string; connection_id: string; name: string;
+  workspace_id?: string; connection_id: string; name: string;
   path: string; directory: string; execution: "local" | "remote"; content: string; sha256: string;
   resources: string[]; warnings: string[];
 };

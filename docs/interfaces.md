@@ -91,7 +91,7 @@ build-server
 
 返回 `Connection: <connection_id>`。拿到 ID 后即可调用远端命令和文件工具；任务工具只使用 `task_id`。
 
-当服务启用了 `--enable-local`，传入 `{"host":"local"}` 会以当前账号直接启动本机 worker。第一个文本块给出连接 ID，第二个文本块给出 `~/.neverssh` 的工作区 ID、适用的 `AGENTS.md` 和 `skills/<目录>/SKILL.md` 的名称与描述。把这个工作区 ID 和列出的名称传给 `ssh_skill_read` 即可读取技能或引用资源。开发其他本机项目时，用连接 ID 和项目路径调用 `ssh_workspace_open`。普通 SSH 连接从打开目标项目时开始读取其规则和技能。
+当服务启用了 `--enable-local`，传入 `{"host":"local"}` 会以当前账号直接启动本机 worker。第一个文本块给出连接 ID。配置了 `~/.neverssh/AGENTS.md` 或个人 skill 时，后续文本块包含规则正文和 `~/.neverssh/skills/<目录>/SKILL.md` 的名称与简介。用该连接 ID 和列出的名称调用 `ssh_skill_read` 可以读取正文或引用资源。需要打开项目时，显式调用 `ssh_workspace_open` 并指定项目路径。
 
 `connection_id` 是当前 MCP 实例内唯一的 8 位小写十六进制 ID。本实例不重复分配 ID；MCP 重启后需要重新连接。
 
@@ -246,12 +246,12 @@ Closed 7a2c9d4f (remote cleanup confirmed).
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 是 | 无 | 打开项目所用的远端连接 ID。 |
 | `path` | string | 是 | 无 | 已存在的远端项目目录；支持绝对路径、~/ 和相对于远端 HOME 的路径。最长 4096 个字符。 |
-| `reread_rules` | boolean | 否 | `false` | 设为 true 重新展示根目录的 AGENTS.md，并清除之前的规则确认。下次访问子目录时再展示该目录的规则。 |
+| `reread_rules` | boolean | 否 | `false` | 设为 true 重新展示根目录的 AGENTS.md，并重置服务记录的规则展示历史。下次访问子目录时再展示该目录的规则。 |
 | `skill_directories` | string[] | 否 | `[".agents/skills",".claude/skills"]` | 替换默认远端 skill 搜索目录，统一从工作区根目录解析一次；默认 .agents/skills 和 .claude/skills，不支持随目标路径发现子目录 skill。绝对路径和 ~/ 指向远端共享目录；空数组关闭发现。最多 16 项。 |
 
 ### 返回
 
-返回工作区标识、远端根目录、Git 状态、项目入口文件和 skill 目录。根目录有待确认规则时，还会返回 `AGENTS.md` 正文、来源、适用目录和确认值。skill 目录列出可调用名称和描述，正文按需读取。Git 状态按原顺序最多显示前 50 项，受 64 KiB 预览预算限制，仅返回完整条目。超出时会显示省略项数。需要完整结果时，在该工作区用 `ssh_bash` 运行 `git status --short -- .`。
+返回工作区标识、远端根目录、Git 状态、项目入口文件和 skill 目录。根目录有尚未展示的规则变化时，还会返回 `AGENTS.md` 正文或移除提示，注明来源和适用目录。skill 目录列出可调用名称和描述，正文按需读取。Git 状态按原顺序最多显示前 50 项，受 64 KiB 预览预算限制，仅返回完整条目。超出时会显示省略项数。需要完整结果时，在该工作区用 `ssh_bash` 运行 `git status --short -- .`。
 
 ### 示例
 
@@ -285,37 +285,36 @@ No AGENTS.md instructions apply to these paths.
 
 规则、目录扫描和 Git 输出都有资源上限；规则不能完整读取时调用失败，目录或 Git 信息不完整时返回可读警告。整个上下文超过响应预算时也会失败；按错误说明重新打开项目并缩减 `skill_directories`，或调整配置中的 `maxFileBytes`。不会静默截断 `AGENTS.md`。Git 缺失或检查失败不阻止文件开发。自动 Git 检查禁用 fsmonitor，并在检测到 clean/process 过滤器时跳过这些过滤器并提示差异；需要正常项目 Git 行为时，先读取规则，再通过 `ssh_bash` 显式检查。
 
-工作区的读取、写入、编辑、上传和下载都先检查适用规则。打开工作区、Bash 结果和暂停的文件操作都会在展示规则时给出 `workspace_rules_ack`。一份规则返回一个字符串，多份规则返回一个数组，每项对应一份规则的当前版本。读完规则后，在文件调用中原样回传即可。也可以把不同响应里的码合并到同一个数组中。
-
-例如，读取 `docs/guide.md` 时收到了根目录和 `docs/` 两份规则。读完后，将同一数组用于读取根目录的 `README.md`，这次只会确认根规则。之后用该数组再读 `docs/guide.md`，也能确认文档规则。期间其他目录发出的确认码不影响这两份规则。
+服务按工作区记录已经展示的规则版本。例如，打开项目时读过根目录的 `AGENTS.md`，随后可以直接读取根目录中的文件。首次读取 `docs/guide.md` 时，若 `docs/AGENTS.md` 有新的适用规则，本次调用先返回其正文。读完后用相同参数重试。并发请求各自检查发起时仍待展示的规则。
 
 `ssh_bash` 会运行命令，并在首次返回结果时附上仍然有效的工作目录规则变化。命令输出、任务信息和退出状态保持原样。若期间已有其他调用发现新版规则，较晚完成的命令会省略旧版。收到规则提示后无需重放命令。
 
-文件工具收到有效确认值后，会记住适用于本次目标的规则版本。其余待确认的新增、变更或删除仍会单独返回。错误码 `WORKSPACE_RULES_CHANGED` 同时用于首次确认和规则变更，错误正文会说明原因。提示丢失后，无确认的重试仍然暂停。暂停的读取不交付文件内容或修订，暂停的下载不创建或覆盖本地文件。
+文件和传输工具用 `WORKSPACE_RULES_CHANGED` 报告首次发现、变更或移除的适用规则，并在访问文件之前暂停。重试时会再检查当前版本。
 
-普通刷新保留工作区的规则确认，重新生成 Git 状态和 skill 目录。上下文丢失时，在 `ssh_workspace_open` 中使用 `reread_rules: true` 清除旧确认值并重新获取根规则。子目录规则在后续访问时加载。规则比较将 CRLF 换行为 LF，仅含空白的规则文件视作没有规则。清空已有规则时会提示该规则已移除。
+普通刷新保留工作区的规则展示记录，重新生成 Git 状态和 skill 目录。上下文丢失时，在 `ssh_workspace_open` 中使用 `reread_rules: true` 重置展示记录并重新获取根规则。子目录规则在后续访问时加载。规则比较将 CRLF 换行为 LF，仅含空白的规则文件视作没有规则。清空已有规则时会提示该规则已移除。
 
 Bash 的规则发现只覆盖 `cwd`，不会分析命令内部的 `cd`、脚本或生成器涉及哪些目录。需要其他目录的规则时，可以在对应 `cwd` 操作或主动读取该目录的 `AGENTS.md`。连接模式不加载项目上下文。项目规则只为已授权任务提供指导，不扩大用户授权，也不改变客户端指令的优先级。
 
-规则采集和路径校验在执行前进行。并发检查遇到较新规则时，工具会重新检查一次。若仍有冲突或确认记录已被显式重置，则返回 `WORKSPACE_RULES_RETRY`，可在同一工作区重试。规则历史达到上限时，`WORKSPACE_REOPEN_REQUIRED` 提示重新打开项目。
+规则采集和路径校验在执行前进行。并发检查遇到较新规则时，工具会重新检查一次。若仍有冲突或展示记录已被显式重置，则返回 `WORKSPACE_RULES_RETRY`，可在同一工作区重试。规则历史达到上限时，`WORKSPACE_REOPEN_REQUIRED` 提示重新打开项目。
 
 工作区属于当前 MCP 实例和连接。连接关闭或失效后，重新连接并打开项目，先检查实际远端状态；工具不会自动重连或重放修改。
 
 ## ssh_skill_read
 
-按需读取该工作区已发现的远端 skill，或读取它引用的 UTF-8 文本资源。此工具读取内容，不执行脚本。
+项目 skill 使用 `workspace_id`。启用本机连接时，使用 `connection_id` 可以直接读取 `ssh_connect` 列出的个人 skill。默认读取 `SKILL.md`，也可以传 `resource` 读取其引用的 UTF-8 文本。
 
 ### 参数
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `workspace_id` | string | 是 | 无 | skill 所属的工作区 ID。 |
-| `skill_name` | string | 是 | 无 | 工作区目录列出的 skill 名称，例如 testing 或 shared@testing；原样使用目录中的名称。最长 65536 个字符。 |
-| `resource` | string | 否 | `"SKILL.md"` | 相对于远端 skill 目录的 UTF-8 文本资源路径；默认读取 SKILL.md，不执行脚本。最长 4096 个字符。 |
+| `connection_id` | string | 否 | 无 | 读取本机个人 skill 时，填 ssh_connect 返回的本机连接 ID。与 workspace_id 选择一个。 |
+| `workspace_id` | string | 否 | 无 | 读取项目 skill 时，填显式打开项目得到的工作区 ID。与 connection_id 选择一个。 |
+| `skill_name` | string | 是 | 无 | 连接或工作区列出的 skill 名称，例如 testing 或 shared@testing；原样使用目录中的名称。最长 65536 个字符。 |
+| `resource` | string | 否 | `"SKILL.md"` | 相对于所选 skill 目录的 UTF-8 文本资源路径；默认读取 SKILL.md，不执行脚本。最长 4096 个字符。 |
 
 ### 返回
 
-返回 skill 的可调用名称、资源远端路径、skill 目录、资源正文，以及可按需继续读取的资源路径。结果标明资源在远端使用。目录列举受预算限制，已知的更深层文本资源仍可通过相对路径读取。
+返回 skill 的名称、所属工作区或连接、资源路径、正文和可继续读取的资源清单。资源清单有数量上限，已知的更深层资源可以通过相对路径读取。
 
 ### 示例
 
@@ -587,7 +586,7 @@ task_b8e3a160  running  7a2c9d4f  /home/developer/.neverssh/sessions/7a2c9d4f/ta
 
 ## 文件与传输
 
-文件工具必须且只能选择 `connection_id` 或 `workspace_id`。`file_path` 是远端文件路径。连接模式从远端 HOME 解析相对路径，工作区模式从项目根目录解析。工作区文件或传输操作返回 `WORKSPACE_RULES_CHANGED` 时，读完规则并携带响应中的 `workspace_rules_ack` 重试原调用。需要恢复上下文时，使用 `ssh_workspace_open` 并设置 `reread_rules: true`。连接模式不加载项目规则。读取返回带行号的文本、受支持的图片，或 Jupyter 单元格及其保存的输出。文件版本按真实目标记录，符号链接与目标路径共享版本。目录列表、文件查找和内容搜索通过 `ssh_bash` 执行 `ls`、`find`、`rg`。
+文件工具必须且只能选择 `connection_id` 或 `workspace_id`。`file_path` 是远端文件路径。连接模式从远端 HOME 解析相对路径，工作区模式从项目根目录解析。工作区文件或传输操作返回 `WORKSPACE_RULES_CHANGED` 时，读完规则后用原参数重试。需要恢复上下文时，使用 `ssh_workspace_open` 并设置 `reread_rules: true`。连接模式不加载项目规则。读取返回带行号的文本、受支持的图片，或 Jupyter 单元格及其保存的输出。文件版本按真实目标记录，符号链接与目标路径共享版本。目录列表、文件查找和内容搜索通过 `ssh_bash` 执行 `ls`、`find`、`rg`。
 
 远端写入、上传和下载会自动创建缺失的父目录；配置了非空 `localTransferRoots` 时，本地父目录不能通过符号链接逃出该范围。`ssh_upload` / `ssh_download` 使用 SFTP，复用当前连接的 ControlMaster；其他工具走 worker，包括图片读取。SSH 压缩默认开启（`compression: true`），可通过本地配置关闭。文件版本由服务端内部记录。项目开发默认直接使用远端文件工具，批量修改和代码生成使用远端 `ssh_bash`；上传下载用于具体的文件传输需求。
 
@@ -601,7 +600,6 @@ task_b8e3a160  running  7a2c9d4f  /home/developer/.neverssh/sessions/7a2c9d4f/ta
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 否 | 无 | 远端连接 ID；与 workspace_id 必须且只能填写一个。 |
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
-| `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `file_path` | string | 是 | 无 | 远端文件路径；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。最长 4096 个字符。 |
 | `offset` | integer | 否 | 无 | 文本起始行号，省略时从第 1 行开始。不小于 1。 |
 | `limit` | integer | 否 | 无 | 最多读取的文本行数，省略时为 2000 行。不小于 1。 |
@@ -670,7 +668,6 @@ PARTIAL view: showing lines 1-2000 of 5000. Use offset=2001 to continue.
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 否 | 无 | 远端连接 ID；与 workspace_id 必须且只能填写一个。 |
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
-| `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `file_path` | string | 是 | 无 | 目标远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。最长 4096 个字符。 |
 | `content` | string | 是 | 无 | 完整文件内容；字符数上限随 maxFileBytes 配置，远端另按 UTF-8 字节数校验。最长 4194304 个字符。 |
 
@@ -724,7 +721,6 @@ File created successfully at: /srv/app/notes.txt
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 否 | 无 | 远端连接 ID；与 workspace_id 必须且只能填写一个。 |
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
-| `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `file_path` | string | 是 | 无 | 要编辑的远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。最长 4096 个字符。 |
 | `old_string` | string | 是 | 无 | 要替换的原文；不能为空，且不能含 NUL。字符数上限随 maxFileBytes 配置。最长 4194304 个字符。 |
 | `new_string` | string | 是 | 无 | 替换后的文本；字符数上限随 maxFileBytes 配置，结果另受远端文件字节上限约束。最长 4194304 个字符。 |
@@ -775,7 +771,6 @@ The file /srv/app/notes.txt has been updated successfully.
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 否 | 无 | 远端连接 ID；与 workspace_id 必须且只能填写一个。 |
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
-| `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `cwd` | string | 否 | 无 | 远端工作目录；默认使用工作区根目录或连接的远端 HOME。最长 4096 个字符。 |
 | `wait_seconds` | number | 否 | `120` | 前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。取值 0～600。 |
 | `localPath` | string | 是 | 无 | 本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。最长 4096 个字符。 |
@@ -785,7 +780,7 @@ The file /srv/app/notes.txt has been updated successfully.
 
 ### 返回
 
-在等待时间内完成，返回原有成功文本；`wait_seconds=0` 或等待到期则返回任务报告和 ID。工作区规则确认在创建任务之前完成。
+在等待时间内完成，返回原有成功文本；`wait_seconds=0` 或等待到期则返回任务报告和 ID。工作区规则检查在创建任务之前完成。
 
 ```text
 Uploaded /Users/me/transfer/logo.png to /srv/app/assets/logo.png (2048 bytes).
@@ -829,7 +824,6 @@ SHA-256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 | --- | --- | --- | --- | --- |
 | `connection_id` | string | 否 | 无 | 远端连接 ID；与 workspace_id 必须且只能填写一个。 |
 | `workspace_id` | string | 否 | 无 | 远端工作区 ID；与 connection_id 必须且只能填写一个。 |
-| `workspace_rules_ack` | string / string[] | 否 | 无 | 仅用于工作区。读完规则后原样回传确认码。每份规则的当前版本对应一个 64 字符的小写十六进制码。可传单个字符串，或包含 1～2048 个码的数组。 |
 | `cwd` | string | 否 | 无 | 远端工作目录；默认使用工作区根目录或连接的远端 HOME。最长 4096 个字符。 |
 | `wait_seconds` | number | 否 | `120` | 前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。取值 0～600。 |
 | `remotePath` | string | 是 | 无 | 要下载的远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。最长 4096 个字符。 |
@@ -909,8 +903,8 @@ Use ssh_task_output with this task_id to query or wait for completion.
 | `FILE_NOT_READ` | 缺少可用于编辑的当前文件版本 | 用 `ssh_read_file` 读完所需页面，再次提交编辑。 |
 | `NO_CHANGES` | 新旧字符串完全相同 | 提供要替换的内容，或跳过这次编辑。 |
 | `WORKSPACE_NOT_FOUND` | 工作区 ID 无效或不再可用 | 确认连接可用后重新打开项目。 |
-| `WORKSPACE_RULES_CHANGED` | 文件或传输操作需要首次确认规则，或已展示的规则发生变化 | 阅读返回的规则，携带 `workspace_rules_ack` 重试。 |
-| `WORKSPACE_RULES_RETRY` | 并发检查发现较新规则或确认状态已重置 | 在同一工作区重试原调用。 |
+| `WORKSPACE_RULES_CHANGED` | 当前文件或传输操作有尚未展示的规则变化 | 阅读返回的规则后用原参数重试。 |
+| `WORKSPACE_RULES_RETRY` | 并发检查发现较新规则或展示记录已重置 | 在同一工作区重试原调用。 |
 | `WORKSPACE_REOPEN_REQUIRED` | 工作区规则历史达到上限 | 重新打开工作区恢复规则检查。 |
 | `SKILL_CATALOG_CHANGED` | 读取期间 skill 目录刷新，原选择已失效 | 使用最新目录中的 skill 名称重试。 |
 | `OPERATION_FAILED` | 本地文件、参数处理失败或图片响应超限 | 按消息检查目录限制、路径和权限；图片响应过大时缩小图片后重试。 |

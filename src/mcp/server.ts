@@ -8,8 +8,7 @@ import {
 } from "@modelcontextprotocol/server";
 import type { z } from "zod";
 import { createToolContracts } from "./contracts";
-import { checkAbort, errorText, ToolError } from "../errors";
-import { SharedOperation } from "../ssh/shared-operation";
+import { errorText, ToolError } from "../errors";
 import type { Runtime } from "../runtime";
 import { bashResult, taskListText, taskText } from "../tasks/text";
 import * as format from "./operation-text";
@@ -17,8 +16,8 @@ import { readResult } from "./read-result";
 import { SERVER_VERSION } from "../remote/bundle";
 import { remotePath, type TransferOptions } from "../files/transfers";
 import { hasCompleteResult, type TaskResult } from "../tasks/manager";
-import { contextText, guidanceText, localProfileText, receiptText, skillText } from "../workspaces/text";
-import type { PreparedScope, RuleAcknowledgment, WorkspaceContext, WorkspaceRead, WorkspaceScope } from "../workspaces/types";
+import { contextText, guidanceText, localProfileText, skillText } from "../workspaces/text";
+import type { PreparedScope, WorkspaceContext, WorkspaceRead, WorkspaceScope } from "../workspaces/types";
 
 /** Package text-only results and operational failures without structured copies. */
 function textResult(text: string, isError = false): CallToolResult {
@@ -34,10 +33,10 @@ export function createServer(runtime: Runtime): McpServer {
   const server = new McpServer({ name: "neverssh", version: SERVER_VERSION }, {
     instructions: [
       runtime.options.enableLocal
-        ? 'Connect to host "local" to operate on the MCP host as its current user. Its connect result includes local rules and a skill workspace_id for ssh_skill_read. Other targets use OpenSSH. cwd and project paths belong to the selected host; transfer localPath belongs to the MCP host.'
+        ? 'Connect to host "local" to operate on the MCP host as its current user. Use its connection_id with ssh_skill_read for personal skills listed at connect. Other targets use OpenSSH. cwd and project paths belong to the selected host; transfer localPath belongs to the MCP host.'
         : "NeverSSH operates on REMOTE hosts through your local OpenSSH. Every cwd and project path is remote; transfer localPath stays local. Your client's own shell and file tools act locally.",
       "Prefer these tools over raw ssh/scp/sftp. Discover with ssh_discover or connect with ssh_connect. Project tools take exactly one connection_id or workspace_id. Identify tasks by task_id.",
-      "Open projects with ssh_workspace_open and load skills with ssh_skill_read. After reading guidance from open, Bash, or WORKSPACE_RULES_CHANGED, pass its workspace_rules_ack on the next applicable file or transfer call. Bash returns cwd guidance with its result and is not sandboxed.",
+      "Open projects with ssh_workspace_open and load skills with ssh_skill_read. If a file or transfer call returns WORKSPACE_RULES_CHANGED, read the guidance and retry the same arguments. Bash returns cwd guidance with its result and is not sandboxed.",
       "ssh_bash starts a fresh non-interactive Bash with no PTY or persisted shell state. A background launch or expired wait returns a task_id. Use ssh_task_output with wait_seconds=-1 to wait for the final result, or ssh_task_stop to stop the task.",
       "ssh_upload and ssh_download also return a task_id if they have not finished within wait_seconds (default 120, max 600). Use 0 for immediate background transfer; wait for confirmed completion before using the destination.",
       "Create and edit project files on the selected host with ssh_write_file/ssh_edit_file; use ssh_bash for generators. Do not stage remote project changes in local files and upload them.",
@@ -73,7 +72,7 @@ export function createServer(runtime: Runtime): McpServer {
       textResult(format.discoverText(await runtime.discovery.discover(context.mcpReq.signal))));
   const connectDescription = "Connect to a host; a ready connection is reused. Returns a connection_id.";
   registerTool("ssh_connect", runtime.options.enableLocal
-    ? connectDescription + ' Use host "local" for this machine. Its response includes ~/.neverssh rules and a workspace_id for ssh_skill_read.'
+    ? connectDescription + ' Use host "local" for this machine. Personal rules and available skills come from ~/.neverssh.'
     : connectDescription,
     contracts.ssh_connect.input, false, async (args, context) => {
       const target = {
@@ -81,14 +80,14 @@ export function createServer(runtime: Runtime): McpServer {
         ...(args.user ? { user: args.user } : {}),
         ...(args.port ? { port: args.port } : {}),
       };
-      let profile: CallToolResult | undefined;
+      let profile = "";
       const connection = await runtime.ssh.connect(target, args.timeout_seconds, context.mcpReq.signal, async (id, signal) => {
         if (runtime.ssh.get(id).link.execution === "local") {
-          profile = await localProfile(id, signal);
+          profile = localProfileText(await runtime.localProfiles.load(id, signal));
         }
       });
       const response = textResult(format.connectText(connection));
-      if (profile) response.content.push(...profile.content);
+      if (profile) response.content.push({ type: "text", text: profile });
       return response;
     });
   registerTool("ssh_sessions", "List ready connections with connection_id, host, user, and port.",
@@ -100,37 +99,23 @@ export function createServer(runtime: Runtime): McpServer {
     });
 
   /** Record guidance only when it is included in a successfully formatted public response. */
-  function openResult(value: WorkspaceContext, render = contextText): CallToolResult {
-    const response = textResult(render(value, runtime.workspaces.guidance(value)));
+  function openResult(value: WorkspaceContext): CallToolResult {
+    const response = textResult(contextText(value, runtime.workspaces.guidance(value)));
     runtime.workspaces.delivered(value);
     return response;
   }
 
-  // Concurrent connects to the same process share one catalog refresh and its rule receipt.
-  const profileLoads = new Map<string, SharedOperation<CallToolResult>>();
-  function localProfile(id: string, signal: AbortSignal): Promise<CallToolResult> {
-    let load = profileLoads.get(id);
-    if (!load || load.controller.signal.aborted) {
-      load = new SharedOperation(async sharedSignal => {
-        try {
-          const profile = await runtime.workspaces.open(id, "~/.neverssh", ["skills"], { signal: sharedSignal });
-          checkAbort(sharedSignal);
-          return openResult(profile, localProfileText);
-        } finally {
-          if (profileLoads.get(id) === load) profileLoads.delete(id);
-        }
-      });
-      profileLoads.set(id, load);
-    }
-    return load.wait(signal);
-  }
-
-  registerTool("ssh_workspace_open", "Open or reopen a project directory on the selected host. Returns workspace_id, pending root guidance with its receipt, a skill catalog, project entry files, and up to 50 Git status entries.",
+  registerTool("ssh_workspace_open", "Open or reopen a project directory on the selected host. Returns workspace_id, new root guidance, a skill catalog, project entry files, and up to 50 Git status entries.",
     contracts.ssh_workspace_open.input, true, async (args, context) => openResult(
       await runtime.workspaces.open(args.connection_id, args.path, args.skill_directories, { signal: context.mcpReq.signal, rereadRules: args.reread_rules })));
-  registerTool("ssh_skill_read", "Read a skill by its workspace catalog name, or its bundled text resource. Resources stay inside the skill directory. Run selected scripts through ssh_bash on that connection.",
-    contracts.ssh_skill_read.input, true, async (args, context) => textResult(skillText(
-      await runtime.workspaces.skill(args.workspace_id, args.skill_name, args.resource, context.mcpReq.signal))));
+  registerTool("ssh_skill_read", "Read a listed skill or its bundled text resource. Use workspace_id for project skills or a local connection_id for personal skills.",
+    contracts.ssh_skill_read.input, true, async (args, context) => {
+      const signal = context.mcpReq.signal;
+      const skill = args.connection_id
+        ? await runtime.localProfiles.read(args.connection_id, args.skill_name, args.resource, signal)
+        : await runtime.workspaces.skill(args.workspace_id!, args.skill_name, args.resource, signal);
+      return textResult(skillText(skill));
+    });
 
   /** Resolve project paths before consulting revisions or touching local transfer payloads. */
   function prepareOperation(args: WorkspaceScope, path: string, context: ServerContext,
@@ -151,7 +136,7 @@ export function createServer(runtime: Runtime): McpServer {
 
   /** Dispatch all five file tools from the same rule check, before reading either side of a transfer. */
   async function withFileAccess(
-    args: WorkspaceScope & { workspace_rules_ack?: RuleAcknowledgment | undefined } &
+    args: WorkspaceScope &
       ({ file_path: string } | { remotePath: string; cwd?: string | undefined }),
     context: ServerContext, execute: (prepared: PreparedScope) => Promise<CallToolResult>, message = "No file was changed.",
     read?: WorkspaceRead,
@@ -159,13 +144,13 @@ export function createServer(runtime: Runtime): McpServer {
     const prepared = "file_path" in args ? await prepareOperation(args, args.file_path, context, undefined, read)
       : await prepareOperation(args, args.remotePath, context, args.cwd);
     if (!prepared.context) return execute(prepared);
-    const changes = runtime.workspaces.reviewGuidance(prepared, args.workspace_rules_ack);
+    const changes = runtime.workspaces.reviewGuidance(prepared);
     if (!changes) return execute(prepared);
-    const reason = changes.changed ? "Previously shown guidance changed." : "These rules need initial confirmation.";
+    const reason = changes.changed ? "Previously shown guidance changed." : "New workspace guidance applies.";
     const error = new ToolError("WORKSPACE_RULES_CHANGED",
-      `${message} ${reason} Review the guidance below, then retry with the returned workspace_rules_ack.\n${receiptText(changes.token, changes.legacyRetryCode)}`);
+      `${message} ${reason} Read the guidance below, then retry the same call.`);
     const response = textResult(errorText(error), true);
-    response.content.push({ type: "text", text: guidanceText(changes, undefined, prepared.context.execution) });
+    response.content.push({ type: "text", text: guidanceText(changes, prepared.context.execution) });
     runtime.workspaces.delivered(prepared.context);
     return response;
   }
@@ -179,7 +164,7 @@ export function createServer(runtime: Runtime): McpServer {
       const response = textResult(result.text, result.isError);
       if (prepared.context) {
         const notice = runtime.workspaces.guidance(prepared.context);
-        const guidance = guidanceText(notice, notice.token, prepared.context.execution);
+        const guidance = guidanceText(notice, prepared.context.execution);
         if (guidance) response.content.push({ type: "text", text: guidance });
         runtime.workspaces.delivered(prepared.context);
       }
@@ -252,7 +237,7 @@ export function createServer(runtime: Runtime): McpServer {
       });
     });
 
-  /** Rules have been confirmed before admitting the background task; no MCP context is retained by it. */
+  /** Check the displayed rule versions before admitting a background transfer. */
   async function runTransfer(type: "upload" | "download", args: TransferOptions & WorkspaceScope &
     { cwd?: string | undefined; wait_seconds: number }, prepared: PreparedScope, signal: AbortSignal): Promise<CallToolResult> {
     const task = await runtime.transfers.execute({

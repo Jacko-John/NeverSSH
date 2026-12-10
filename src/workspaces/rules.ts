@@ -1,26 +1,19 @@
-/** Track the versions of scoped instructions observed, shown, and confirmed in one workspace. */
-import { createHash, randomBytes } from "node:crypto";
+/** Track which versions of scoped instructions have been shown in one workspace. */
 import { posix } from "node:path";
 import { ToolError } from "../errors";
-import type { Instruction, InstructionReview, RuleAcknowledgment, WorkspaceContext } from "./types";
+import type { Instruction, InstructionReview, WorkspaceContext } from "./types";
 
 export const MAX_KNOWN_RULES = 2048;
 
 type RuleVersion = {
-  receipt: string; scope: string; sha256: string | null; insertion: number;
-  shown: boolean; replacesShown: boolean; confirmedAt?: number;
+  scope: string; sha256: string | null; insertion: number;
+  replacesShown: boolean; shownAt?: number;
 };
 type Entry = { version: RuleVersion; instruction?: Instruction };
 export type RuleSnapshot = { history: WorkspaceRules; versions: ReadonlyMap<string, RuleVersion | undefined>; entries: readonly Entry[] };
 type RuleContext = Pick<WorkspaceContext, "instructions" | "rule_scopes">;
 
-/** v0.7 clients copy one code back into the original file call. Recompute it from the full snapshot. */
-function legacyRetryCode(view: RuleSnapshot): string {
-  const receipts = view.entries.map(entry => entry.version.receipt).sort();
-  return createHash("sha256").update("file-review:").update(receipts.join("")).digest("hex");
-}
-
-/** Return the version receipts alongside the rules shown, without keeping a record of the response. */
+/** Collect the new or removed instructions that apply to this operation. */
 function ruleNotice(entries: Entry[]): InstructionReview | undefined {
   if (!entries.length) return;
   const updated: Instruction[] = [];
@@ -29,11 +22,10 @@ function ruleNotice(entries: Entry[]): InstructionReview | undefined {
     if (entry.instruction) updated.push(entry.instruction);
     else removals.push(entry.version);
   }
-  const token = entries.length === 1 ? entries[0]!.version.receipt : entries.map(entry => entry.version.receipt).sort();
   // Keep removals in their original registration order across different ancestor chains.
   const removed = removals.sort((a, b) => a.insertion - b.insertion)
     .map(({ scope }) => ({ path: posix.join(scope, "AGENTS.md"), scope }));
-  return { updated, removed, token, changed: entries.some(entry => entry.version.replacesShown) };
+  return { updated, removed, changed: entries.some(entry => entry.version.replacesShown) };
 }
 
 export function retryInspection(): ToolError {
@@ -50,13 +42,13 @@ export class WorkspaceRules {
   // Also remember observations of absent rules: an older inspection must not resurrect one.
   private readonly observedAt = new Map<string, number>();
   private evictedBefore = 0;
-  private confirmation = 0;
+  private delivery = 0;
   private insertion = 0;
   private overflow = false;
   // A condition describes the last approved read's directory scopes and their current contents.
   private permitted: string | undefined;
 
-  get confirmedThrough(): number { return this.confirmation; }
+  get shownThrough(): number { return this.delivery; }
   get readCondition(): string | undefined { return this.permitted; }
   /** Apply a whole remote inspection together. A conflicting older result must be fetched again. */
   observe(context: RuleContext, order: number, mode: "access" | "refresh" | "reread" = "access"): RuleSnapshot | undefined {
@@ -71,15 +63,14 @@ export class WorkspaceRules {
       if ((version?.sha256 ?? null) !== sha256) {
         if (order < (this.observedAt.get(scope) ?? this.evictedBefore)) return false;
         changed = true;
-        const replacesShown = !!version && (version.shown || version.replacesShown);
+        const replacesShown = !!version && (version.shownAt !== undefined || version.replacesShown);
         if (!instruction && !replacesShown) {
-          // No response ever showed this rule. Its disappearance needs no acknowledgment.
+          // There is no removal to report for a rule that was never shown.
           size--;
           version = undefined;
         } else {
           if (!version) size++;
-          version = { receipt: randomBytes(32).toString("hex"), scope, sha256, replacesShown, shown: false,
-            insertion: version?.insertion ?? ++this.insertion };
+          version = { scope, sha256, replacesShown, insertion: version?.insertion ?? ++this.insertion };
         }
       }
       versions.set(scope, version);
@@ -133,38 +124,25 @@ export class WorkspaceRules {
     return true;
   }
 
-  /** Only a returned receipt can confirm a version. A partial receipt leaves other scopes pending. */
-  review(view: RuleSnapshot, confirmedBefore: number, ack?: RuleAcknowledgment, condition?: string): InstructionReview | undefined {
+  /** Concurrent file calls each see any rule that had not been shown when their call began. */
+  review(view: RuleSnapshot, shownBefore: number, condition?: string): InstructionReview | undefined {
     if (this.overflow) throw historyFull();
     if (!this.isCurrent(view)) throw retryInspection();
-    const tokens = ack && typeof ack !== "string" ? new Set(ack) : undefined;
-    const legacyRetry = typeof ack === "string" && view.entries.length > 1 && ack === legacyRetryCode(view);
-    const pending: Entry[] = [];
-    for (const entry of view.entries) {
-      const version = entry.version;
-      if (version.confirmedAt !== undefined && version.confirmedAt <= confirmedBefore) continue;
-      if (ack === version.receipt || tokens?.has(version.receipt) || legacyRetry) {
-        version.confirmedAt ??= ++this.confirmation;
-      } else {
-        pending.push(entry);
-      }
-    }
-    const review = ruleNotice(pending);
-    if (review && pending.length > 1) review.legacyRetryCode = legacyRetryCode(view);
+    const review = ruleNotice(view.entries.filter(({ version }) => version.shownAt === undefined || version.shownAt > shownBefore));
     if (!review && condition) this.permitted = condition;
     return review;
   }
 
-  /** Bash shows new guidance once. Opening also offers another receipt for unconfirmed root rules. */
-  presentation(view: RuleSnapshot, opening: boolean): InstructionReview | undefined {
+  /** Show only current rule versions that the server has not delivered. */
+  presentation(view: RuleSnapshot): InstructionReview | undefined {
     return ruleNotice(view.entries.filter(({ version }) => this.latest.get(version.scope) === version &&
-      (opening ? version.confirmedAt === undefined : !version.shown)));
+      version.shownAt === undefined));
   }
 
   /** Commit presentation only for versions that still match the inspected files. */
   displayed(view: RuleSnapshot): void {
     for (const { version } of view.entries) {
-      if (this.latest.get(version.scope) === version) version.shown = true;
+      if (this.latest.get(version.scope) === version) version.shownAt ??= ++this.delivery;
     }
   }
 }

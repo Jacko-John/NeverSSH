@@ -5,6 +5,7 @@ import { FileRevisions } from "./files/revisions";
 import { SshTransport } from "./ssh/transport";
 import { TaskManager } from "./tasks/manager";
 import { WorkspaceManager } from "./workspaces/manager";
+import { LocalProfiles } from "./workspaces/skills";
 import { TransferTaskManager } from "./files/transfer-tasks";
 import { ShortIds } from "./ids";
 import type { RemoteResult } from "./ssh/request-channel";
@@ -15,6 +16,7 @@ export class Runtime {
   readonly transfers: TransferTaskManager;
   readonly discovery: Discovery;
   readonly workspaces: WorkspaceManager;
+  readonly localProfiles: LocalProfiles;
   readonly files = new FileRevisions();
   private closing?: Promise<void>;
   private readonly closingConnections = new Map<string, Promise<RemoteResult>>();
@@ -26,6 +28,7 @@ export class Runtime {
     this.transfers = new TransferTaskManager(this.ssh, this.files, taskIds);
     this.discovery = new Discovery(config, options.enableLocal);
     this.workspaces = new WorkspaceManager(this.ssh);
+    this.localProfiles = new LocalProfiles(this.ssh);
   }
 
   /** Stop transfers while their authenticated SSH connection can still clean up staging. */

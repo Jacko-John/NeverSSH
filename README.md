@@ -155,7 +155,7 @@ cp -R skills/neverssh ~/.claude/skills/
 }
 ```
 
-启用本机连接后，调用 `ssh_connect({"host":"local"})`。结果中的 `Connection` 可用来操作本机或打开实际项目。`Workspace` 对应 `~/.neverssh`，连接时会展示该目录下的 `AGENTS.md` 和 `skills/<目录>/SKILL.md` 中登记的技能名称及描述。在 `ssh_skill_read` 中传入这个工作区 ID 和列出的 `skill_name` 即可读取全文。再次连接会刷新目录，尚未配置规则或技能时也可连接。
+启用本机连接后，调用 `ssh_connect({"host":"local"})` 即可取得 `connection_id`。配置了个人规则或技能时，连接结果还会列出 `~/.neverssh/AGENTS.md` 正文和 `~/.neverssh/skills/<目录>/SKILL.md` 的名称及简介。用 `ssh_skill_read({"connection_id":"<连接 ID>","skill_name":"<列出的名称>"})` 读取个人技能，重新连接可刷新清单。需要项目上下文时再调用 `ssh_workspace_open` 并指定项目目录。
 
 本机目标遵循 `access` 配置，连接时省略 `user` 和 `port`。上传和下载在本机文件系统中暂存、校验并提交，`localTransferRoots` 继续约束 `localPath`。
 
@@ -171,11 +171,11 @@ cp -R skills/neverssh ~/.claude/skills/
 
 项目文件默认直接在远端处理：用 `ssh_read_file` 读取，`ssh_write_file` 创建或整体写入，`ssh_edit_file` 做局部修改。批量变更和代码生成通过远端 `ssh_bash` 完成，再在远端测试和检查 diff。不要把“本地临时文件加上传”或“下载、本地编辑、再上传”当成默认开发流程。
 
-打开项目时，如果根目录有待确认的 `AGENTS.md`，结果会包含规则正文和 `workspace_rules_ack`。读完规则，把这个值原样带入下一次文件操作。一次展示多份规则时，该值是一个数组，每份规则各有一个码。并行读取多个文件可以共用这个值，每次只确认适用于目标文件的规则。进入有额外规则的子目录，工具会先返回 `WORKSPACE_RULES_CHANGED` 和仍需确认的部分。读取、写入、编辑、上传和下载都遵循这个流程。
+打开项目时，服务展示根目录的 `AGENTS.md` 并记住已展示的版本。读取、写入、编辑、上传或下载时，如果目标路径有尚未展示的新增、变更或删除规则，工具先返回 `WORKSPACE_RULES_CHANGED` 和规则变化。读完后，用原参数重试即可。
 
-`ssh_bash` 随命令结果展示工作目录的新规则和确认值。需要某个子目录的规则时，将 `cwd` 设为该目录。如果较早启动的命令晚于新版规则返回，它仍保留命令输出，并省略已经过期的规则。命令已经运行，无需重放。只使用 `connection_id` 的调用不加载项目规则。
+`ssh_bash` 随命令结果展示工作目录的新规则。需要某个子目录的规则时，将 `cwd` 设为该目录。如果较早启动的命令晚于新版规则返回，它仍保留命令输出，并省略已经过期的规则。命令已经运行，无需重放。只使用 `connection_id` 的调用不加载项目规则。
 
-使用相同连接、项目路径和 skill 配置再次打开工作区，可以刷新 Git 状态和 skill 目录。已确认的规则继续有效。规则提示丢失时，直接重发文件调用会再次得到待确认规则。
+使用相同连接、项目路径和 skill 配置再次打开工作区，可以刷新 Git 状态和 skill 目录。普通刷新保留规则的展示记录。上下文丢失时，传入 `reread_rules: true` 可重新展示根规则，子目录规则会在下次访问时展示。
 
 默认只从工作区根目录下的 `.agents/skills` 和 `.claude/skills` 发现 skill，不支持随操作路径发现子目录 skill。进入子目录不会新增该子目录的 skill；`AGENTS.md` 仍按目标路径收集。`skill_directories` 可替换默认搜索目录：相对目录从工作区根解析一次，绝对路径和 `~/` 可指定远端共享或个人目录。
 

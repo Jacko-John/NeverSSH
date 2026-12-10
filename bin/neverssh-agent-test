@@ -1,0 +1,7 @@
+#!/bin/sh
+# Start the agent test version from this checkout, preserving the client's working directory.
+set -eu
+
+# GUI clients may omit Bun's installation directory from PATH.
+bun_bin=$(command -v bun) || bun_bin="${BUN_INSTALL:-$HOME/.bun}/bin/bun"
+exec "$bun_bin" "$(dirname "$0")/../src/index.ts" "$@"

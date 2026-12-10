@@ -116,7 +116,10 @@ describe("MCP and connections", () => {
     const listing = await client.listTools();
     expect(listing.tools).toHaveLength(15);
     expect(listing.tools.some((tool) => tool.name === "ssh_disconnect")).toBe(false);
-    for (const tool of listing.tools) expect(tool.outputSchema, tool.name).toBeUndefined();
+    for (const tool of listing.tools) {
+      expect(tool.outputSchema, tool.name).toBeUndefined();
+      expect(tool.annotations?.destructiveHint, tool.name).toBe(false);
+    }
     for (const name of ["ssh_exec", "ssh_poll", "ssh_input", "ssh_cancel", "ssh_jobs"]) {
       expect(listing.tools.some((tool) => tool.name === name)).toBe(false);
     }
@@ -130,7 +133,6 @@ describe("MCP and connections", () => {
       expect(listing.tools.find((tool) => tool.name === name)?.inputSchema.properties).toEqual({});
     }
     expect(Object.keys(listing.tools.find((tool) => tool.name === "ssh_close")?.inputSchema.properties ?? {})).toEqual(["connection_id"]);
-    expect(listing.tools.find((tool) => tool.name === "ssh_close")?.annotations?.destructiveHint).toBe(true);
     for (const name of ["ssh_close", "ssh_workspace_open"]) {
       expect(listing.tools.find((tool) => tool.name === name)?.inputSchema.required).toContain("connection_id");
     }

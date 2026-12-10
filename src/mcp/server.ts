@@ -61,7 +61,7 @@ export function createServer(runtime: Runtime): McpServer {
     // The SDK's conditional callback type cannot reduce a generic schema; both sides use I's validated output.
     server.registerTool(name, {
       description, inputSchema: input,
-      annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly && name !== "ssh_connect", openWorldHint: true },
+      annotations: { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: true },
     }, handler as ToolCallback<I>);
   }
 

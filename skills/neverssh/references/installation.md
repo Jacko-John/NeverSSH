@@ -64,6 +64,21 @@ command = "/absolute/path/to/neverssh"
 tool_timeout_sec = 7200
 ```
 
+### Pi
+
+Add the server to `~/.pi/agent/mcp.json` (or `.pi/mcp.json` in a trusted project), then run `/reload` or `pi mcp list` to verify. Pi measures `timeout` in seconds; passing `7200000` overflows its 32-bit timer (`7200000000` ms) and fails immediately.
+
+```json
+{
+  "mcpServers": {
+    "neverssh": {
+      "command": "/Users/you/.local/bin/neverssh",
+      "timeout": 7200
+    }
+  }
+}
+```
+
 ### JSON configuration for other clients
 
 ```json
@@ -103,7 +118,7 @@ For Claude Code, register the source checkout with this configuration.
 }
 ```
 
-Add `--config` and the configuration file path to `args` when needed. For other clients, use the same command and arguments with the two-hour timeout in that client's settings. Restart the client after any configuration change.
+Add `--config` and the configuration file path to `args` when needed. For other clients, use the same command and arguments with the two-hour timeout in that client's settings and units (for example, `"timeout": 7200` in Pi or `tool_timeout_sec = 7200` in Codex). Restart or reload the client after any configuration change.
 
 ## Verify the server
 
@@ -162,6 +177,7 @@ Without a host, the command lists candidates. With a host, it opens a temporary 
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
 | `ENOENT ... '~/.local/bin/neverssh'` | Literal `~` in the MCP configuration | Use the absolute path |
+| `MCP request timed out after 7200000000ms` or `TimeoutOverflowWarning` | Millisecond timeout (`7200000`) used in Pi (`timeout` takes seconds and overflows a 32-bit JS timer) | Set `"timeout": 7200` in `mcp.json` |
 | `requires Node.js >= 22 or Bun >= 1.3` at server start | GUI client `PATH` lacks Node 22+ and Bun | Add Node 22+ or Bun to the client environment, or register an absolute runtime path |
 | `SSH_AUTH_FAILED` | Non-interactive authentication fails, or the client has no agent | Test `ssh -o BatchMode=yes <host> true`; fix keys or agent; expose `SSH_AUTH_SOCK` to the client |
 | `SSH_HOST_KEY_ERROR` | Host key is missing or changed | Verify the host out of band and record the correct key locally; NeverSSH does not accept relaxed checking |

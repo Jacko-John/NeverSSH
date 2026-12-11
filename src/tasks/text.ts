@@ -106,9 +106,11 @@ export function taskListText(tasks: TaskSummary[], transfers: TransferTaskResult
 }
 
 /** Classify the initial invocation while preserving its real exit code for later task queries. */
-export function bashResult(task: TaskResult, command: string): { text: string; isError: boolean } {
+export function bashResult(task: TaskResult, command: string, background = false): { text: string; isError: boolean } {
   const output = programOutput(task, false);
-  if (task.exit_code === 0 && task.reason === undefined && hasCompleteResult(task)) return { text: output, isError: false };
+  if (!background && task.exit_code === 0 && task.reason === undefined && hasCompleteResult(task)) {
+    return { text: output, isError: false };
+  }
   const acceptedExitOne = task.finished && task.reason === undefined && task.exit_code === 1 && acceptsExitOne(command);
   const isError = task.finished && (task.reason !== undefined || (task.exit_code !== 0 && !acceptedExitOne));
   const header = bashHeader(task, acceptedExitOne).join("\n");

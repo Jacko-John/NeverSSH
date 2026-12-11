@@ -73,7 +73,7 @@ curl -fsSL https://github.com/Jacko-John/NeverSSH/releases/latest/download/never
 chmod +x ~/.local/bin/neverssh
 ```
 
-在 Claude Code（`.mcp.json`）中配置两小时超时以支持 `task(action="output", wait_seconds=-1)`：
+在 Claude Code（`.mcp.json`，`timeout` 单位为毫秒）中配置两小时超时以支持 `task(action="output", wait_seconds=-1)`：
 
 ```json
 {
@@ -85,6 +85,11 @@ chmod +x ~/.local/bin/neverssh
   }
 }
 ```
+
+其他客户端请按各自的字段和单位配置两小时超时：
+
+- **Pi**（`~/.pi/agent/mcp.json`）：`"timeout": 7200`（单位为秒；若误填毫秒值 `7200000`，换算为毫秒后会触发 JavaScript 32 位定时器溢出，退化为 1 ms 立即超时）
+- **Codex**（`~/.codex/config.toml`）：`tool_timeout_sec = 7200`（单位为秒）
 
 对于无本地能力的客户端，可传入 `--standalone`（必要时附带 `--no-destructive-hints`）：
 
@@ -99,7 +104,7 @@ chmod +x ~/.local/bin/neverssh
 }
 ```
 
-Codex 及其他客户端配置、从源码启动与排错见 [安装说明](skills/neverssh/references/installation.md)。支持 Agent Skill 的客户端可将 [skills/neverssh](skills/neverssh/SKILL.md) 复制到用户 skill 目录（例如 `~/.claude/skills/neverssh`）。
+Pi、Codex 及其他客户端配置、从源码启动与排错见 [安装说明](skills/neverssh/references/installation.md)。支持 Agent Skill 的客户端可将 [skills/neverssh](skills/neverssh/SKILL.md) 复制到用户 skill 目录（例如 `~/.claude/skills/neverssh` 或 `~/.pi/agent/skills/neverssh`）。
 
 ## 核心工作流与安全护栏
 

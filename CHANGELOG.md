@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Rewrote MCP server instructions, tool descriptions, and parameter schemas so each tool states its target scope, action-specific field constraints, path resolution rules, and foreground wait behavior without exposing disabled `local` or `profile` options.
+- Preserved the `Task:` header, exit code, and log path on `bash` calls with `run_in_background: true` or `wait_seconds: 0` even when the command finishes before the initial response returns.
+- Added Pi MCP registration examples (`"timeout": 7200` in seconds) and troubleshooting notes for 32-bit JavaScript timer overflow when a millisecond timeout is copied into `mcp.json`.
+
 ## 1.0.0
 
 ### Breaking changes

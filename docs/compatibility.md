@@ -77,7 +77,7 @@ skill 默认只从工作区根目录的 `.agents/skills`、`.claude/skills` 发�
 
 | 维度 | 当前值 | 兼容规则 |
 | --- | --- | --- |
-| MCP 服务版本 | `1.0.0` | `1.0` 起按 semver 升 major |
+| MCP 服务版本 | `1.0.1` | `1.0` 起按 semver 升 major |
 | worker 协议 | `4` | JSON 行支持条件读取、文本分片和按需命令预览。协议不匹配时返回 `PROTOCOL_INCOMPATIBLE` |
 | 构建 ID | 源码内容哈希 | 本地与远端必须完全一致；不匹配返回 `BUILD_MISMATCH` |
 | 最低 Python | `3.8` | 在加载任何源码前检查；过旧返回 `RUNTIME_UNSUPPORTED` |

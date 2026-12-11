@@ -1,5 +1,9 @@
 /** Exercise foreground waits, output bounds, and lifecycle races without remote processes. */
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { configSchema } from "../src/config";
+import { createServer } from "../src/mcp/server";
+import { Runtime } from "../src/runtime";
 import { RemoteChannel, type RemoteResult } from "../src/ssh/request-channel";
 import { TaskManager } from "../src/tasks/manager";
 import { bashResult } from "../src/tasks/text";
@@ -416,6 +420,54 @@ test("a zero-wait Bash launch returns at startup when progress arrived in the sa
   expect(fixture.messages).toEqual([]);
   emit(channel, { event: "exit", outputBytes: 80000, outputComplete: true, exitCode: 0 });
   channel.finish(0);
+});
+
+test("zero-wait and background Bash calls retain task_id even when exit arrives before the first response", async () => {
+  const runtime = new Runtime(configSchema.parse({}));
+  Object.assign(runtime, { tasks });
+  runtime.ssh.resolveConnection = async () => CONNECTION;
+  runtime.ssh.cwd = () => REMOTE_HOME;
+  const client = new Client({ name: "neverssh-zero-wait-test", version: "1.0.0" });
+  const [localSide, remoteSide] = InMemoryTransport.createLinkedPair();
+  await createServer(runtime).connect(remoteSide);
+  await client.connect(localSide);
+  try {
+    const nextChannel = async (): Promise<RemoteChannel> => {
+      while (fixture.channels.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      await Promise.resolve();
+      return fixture.channels.pop()!;
+    };
+
+    for (const extra of [{ wait_seconds: 0 }, { run_in_background: true }] as const) {
+      const call = client.callTool({ name: "bash", arguments: { target: "fixture", command: "printf done", ...extra } });
+      const channel = await nextChannel();
+      fixture.started(channel);
+      fixture.output(channel, Buffer.from("done"));
+      fixture.finish(channel, 0);
+
+      const response = await call;
+      expect(response.isError).toBeFalsy();
+      const text = (response.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      const match = /^Task: (task_[a-f0-9]{8}) \(completed\)\nExit code: 0\nLog: .+\n\ndone$/.exec(text);
+      expect(match, text).not.toBeNull();
+
+      const queried = await client.callTool({ name: "task", arguments: { action: "output", task_id: match![1] } });
+      const queriedText = (queried.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      expect(queriedText).toContain(`Task: ${match![1]} (completed)`);
+      expect(queriedText).toContain("stdout:\ndone");
+    }
+
+    const foreground = client.callTool({ name: "bash", arguments: { target: "fixture", command: "printf done" } });
+    const channel = await nextChannel();
+    fixture.started(channel);
+    fixture.output(channel, Buffer.from("done"));
+    fixture.finish(channel, 0);
+    const response = await foreground;
+    expect((response.content as Array<{ type: string; text?: string }>)[0]?.text).toBe("done");
+  } finally {
+    await client.close();
+    await runtime.close();
+  }
 });
 
 test("an invalid tail cannot publish partial data or acknowledge a later progress checkpoint", async () => {

@@ -295,3 +295,62 @@ test("host, bash, and task contracts enforce action-specific arguments and wait 
     }
   }
 });
+
+test("tool and parameter descriptions stay minimal, non-leaky, and aligned with local and profile switches", async () => {
+  for (const enableLocal of [false, true]) {
+    for (const enableProfile of [false, true]) {
+      const modeLabel = `local=${enableLocal}, profile=${enableProfile}`;
+      const modeRuntime = new Runtime(configSchema.parse({ local: enableLocal, profile: enableProfile }));
+      const modeClient = new Client({ name: "neverssh-switch-contract-test", version: "1.0.0" });
+      try {
+        const [localSide, remoteSide] = InMemoryTransport.createLinkedPair();
+        await createServer(modeRuntime).connect(remoteSide);
+        await modeClient.connect(localSide);
+
+        const instructions = modeClient.getInstructions() ?? "";
+        expect(instructions.split("\n")[0]!.length, modeLabel).toBeLessThanOrEqual(250);
+        expect(instructions.includes('"local"'), modeLabel).toBe(enableLocal);
+        expect(instructions.includes("personal skills"), modeLabel).toBe(enableProfile);
+        expect(instructions.includes("~/.neverssh"), modeLabel).toBe(false);
+        expect(instructions, modeLabel).toContain("attaches new cwd rules after running");
+        expect(instructions, modeLabel).toContain('task(action="output", task_id, wait_seconds=-1)');
+
+        const modeTools = (await modeClient.listTools()).tools;
+        for (const tool of modeTools) {
+          expect(tool.description?.trim().length ?? 0, `${modeLabel} ${tool.name}`).toBeGreaterThan(20);
+          expect(tool.description?.includes("~/.neverssh"), `${modeLabel} ${tool.name}`).toBe(false);
+          if (!enableLocal) expect(tool.description, `${modeLabel} ${tool.name}`).not.toContain('"local"');
+          if (!enableProfile) expect(tool.description, `${modeLabel} ${tool.name}`).not.toContain("personal");
+          const properties = (tool.inputSchema.properties ?? {}) as Record<string, { description?: string }>;
+          for (const [field, property] of Object.entries(properties)) {
+            expect(property.description?.includes("~/.neverssh") ?? false, `${modeLabel} ${tool.name}.${field}`).toBe(false);
+            if (!enableLocal) expect(property.description ?? "", `${modeLabel} ${tool.name}.${field}`).not.toContain('"local"');
+            if (!enableProfile) expect(property.description ?? "", `${modeLabel} ${tool.name}.${field}`).not.toContain("personal");
+          }
+        }
+
+        const byName = (name: string) => modeTools.find((entry) => entry.name === name)!;
+        expect(byName("host").description?.includes('"local"'), modeLabel).toBe(enableLocal);
+        expect(byName("host").description, modeLabel).toContain("timeout");
+        expect(byName("host").description, modeLabel).toContain("stop its tasks");
+        expect(byName("skill_read").description?.includes("personal"), modeLabel).toBe(enableProfile);
+        expect(byName("skill_read").description, modeLabel).not.toContain("remote OpenSSH workspace");
+        expect(byName("task").description, modeLabel).toContain("unread output");
+        expect(byName("transfer").description, modeLabel).toContain("MCP server host");
+        expect(byName("transfer").description, modeLabel).not.toContain("MCP client");
+
+        const propsOf = (name: string) => byName(name).inputSchema.properties as Record<string, { description?: string }>;
+        expect(propsOf("skill_read").target?.description?.includes("omit"), modeLabel).toBe(enableProfile);
+        expect(propsOf("skill_read").target?.description?.startsWith("Required "), modeLabel).toBe(!enableProfile);
+        expect(propsOf("bash").command?.description, modeLabel).toContain("Use cwd for the initial directory");
+        expect(propsOf("bash").wait_seconds?.description, modeLabel).toContain("continues in background");
+        expect(propsOf("task").task_id?.description, modeLabel).toContain('required for "output" and "stop"');
+        expect(propsOf("read_file").file_path?.description, modeLabel).toContain("workspace root");
+        expect(propsOf("transfer").local_path?.description, modeLabel).toContain("MCP server host");
+      } finally {
+        await modeClient.close();
+        await modeRuntime.close();
+      }
+    }
+  }
+});

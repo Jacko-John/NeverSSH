@@ -25,6 +25,7 @@ type Outcome =
 export type TransferRequest = {
   type: Direction;
   connectionId: string;
+  workspaceId?: string | undefined;
   args: TransferOptions;
   cwd?: string | undefined;
   revisionPath?: string | undefined;
@@ -49,6 +50,7 @@ export type TransferTaskResult = {
 type TransferTask = {
   id: string;
   connectionId: string;
+  workspaceId?: string | undefined;
   type: Direction;
   localPath: string;
   remotePath: string;
@@ -123,7 +125,7 @@ export class TransferTaskManager {
 
     const controller = new AbortController();
     const task: TransferTask = {
-      id: `task_${this.ids.next()}`, connectionId: request.connectionId, type: request.type,
+      id: `task_${this.ids.next()}`, connectionId: request.connectionId, workspaceId: request.workspaceId, type: request.type,
       localPath: request.args.localPath, remotePath: request.args.remotePath,
       controller, signal: AbortSignal.any([controller.signal, connectionSignal]),
       changed: new EventEmitter(), progress: { phase: "preparing" }, read: false,
@@ -220,11 +222,12 @@ export class TransferTaskManager {
     return result;
   }
 
-  list(connectionId?: string): TransferTaskResult[] {
+  list(connectionId?: string, workspaceId?: string): TransferTaskResult[] {
     this.prune();
     return [...this.tasks.values()]
       .filter(task => (task.finishedAt === undefined || !task.read) &&
-        (connectionId === undefined || task.connectionId === connectionId))
+        (connectionId === undefined || task.connectionId === connectionId) &&
+        (workspaceId === undefined || task.workspaceId === workspaceId))
       .sort((left, right) => Number(left.finishedAt !== undefined) - Number(right.finishedAt !== undefined) ||
         (right.finishedAt ?? 0) - (left.finishedAt ?? 0))
       .map(task => this.snapshot(task));

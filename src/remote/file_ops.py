@@ -53,7 +53,7 @@ def open_regular_file(filename, limit, follow_symlinks=True, limit_name="maxFile
         if info.st_size > limit:
             message = "File exceeds " + limit_name
             if limit_name == "maxFileBytes":
-                message += "; inspect or convert it on the remote host with ssh_bash"
+                message += "; inspect or convert it on the host with bash"
             raise ValueError(message)
         yield handle, info
 
@@ -117,15 +117,24 @@ def text_from(data, lossy=False):
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         if lossy:
             return data.decode("utf-16", errors="replace")
-        raise ValueError("Cannot edit UTF-16 text. Use ssh_write_file with clean UTF-8 text "
-                         "or convert its encoding with ssh_bash.")
+        raise ValueError("Cannot edit UTF-16 text. Use write_file with clean UTF-8 text "
+                         "or convert its encoding with bash.")
     if b"\x00" in data:
-        raise ValueError("Binary file: inspect it with a format-specific tool or replace it with ssh_upload")
+        raise ValueError("Binary file: inspect it with a format-specific tool or replace it with transfer")
     try:
         return data.decode("utf-8", errors="replace" if lossy else "strict")
     except UnicodeDecodeError:
-        raise ValueError("Cannot edit non-UTF-8 text. Read it with ssh_read_file and supply clean UTF-8 "
-                         "content to ssh_write_file, or convert its encoding with ssh_bash.") from None
+        raise ValueError("Cannot edit non-UTF-8 text. Read it with read_file and supply clean UTF-8 "
+                         "content to write_file, or convert its encoding with bash.") from None
+
+
+def format_size(num_bytes):
+    """Render compact human-readable byte counts for paging guidance."""
+    if num_bytes < 1024:
+        return "%d bytes" % num_bytes
+    if num_bytes < 1024 * 1024:
+        return "%.1f KiB" % (num_bytes / 1024)
+    return "%.2f MiB" % (num_bytes / (1024 * 1024))
 
 
 def line_spans(text):
@@ -213,16 +222,17 @@ def read_file(request):
         return result
     if extension:
         raise ValueError("Binary file (%s): use a format-specific skill or inspect it with an appropriate "
-                         "reader through ssh_bash" % extension)
+                         "reader through bash" % extension)
+    text = text_from(data, lossy=True)
+    total = line_count(text)
     start = args.get("startLine", 1) - 1
     count = args.get("lineCount", 2000)
     oversized = start == 0 and len(data) > read_formats.TEXT_READ_BYTES
-    paging_hint = ("Whole-file read exceeds 256 KiB. Read a smaller range with offset and limit "
-                   "or search with rg through ssh_bash.")
+    summary = "%s, %d lines" % (format_size(len(data)), total)
+    paging_hint = ("Whole-file read exceeds 256 KiB (%s). Read a smaller range with offset and limit "
+                   "or search with rg through bash." % summary)
     if oversized and "lineCount" not in args:
         raise ValueError(paging_hint)
-    text = text_from(data, lossy=True)
-    total = line_count(text)
     end = min(start + count, total)
     if oversized and end == total:
         raise ValueError(paging_hint)
@@ -236,8 +246,8 @@ def read_file(request):
         if size > remaining:
             if end == total:
                 raise ValueError(paging_hint)
-            raise ValueError("Selected range exceeds the read byte budget. Read a narrower range with "
-                             "offset and limit or search with rg through ssh_bash.")
+            raise ValueError("Selected range exceeds the read byte budget (file is %s). Read a narrower range with "
+                             "offset and limit or search with rg through bash." % summary)
         first = min(first, left)
         last = right
         remaining -= size
@@ -265,10 +275,10 @@ def write_file(request):
                 extension = read_formats.file_format(current, args["path"], filename)
                 nul_binary = b"\x00" in current and not current.startswith((b"\xff\xfe", b"\xfe\xff"))
                 if (extension not in ("", ".ipynb") or nul_binary) and not read_formats.image_mime_type(current):
-                    raise ValueError("Binary file: use ssh_upload with overwrite=true to replace it, "
-                                     "or use a format-specific command through ssh_bash.")
-                raise ValueError("File exists: read it with ssh_read_file first, through the last page. "
-                                 "For a file the reader cannot open, use ssh_upload with overwrite=true to replace it.")
+                    raise ValueError("Binary file: use transfer(direction=\"upload\", overwrite=true) to replace it, "
+                                     "or use a format-specific command through bash.")
+                raise ValueError("File exists: read it with read_file first, through the last page. "
+                                 "For a file the reader cannot open, use transfer(direction=\"upload\", overwrite=true) to replace it.")
             if digest(current) != expected:
                 raise ValueError("Content conflict: file changed since it was read; read it again")
         data = base64.b64decode(args["base64"], validate=True)
@@ -277,7 +287,7 @@ def write_file(request):
                 current.decode("utf-8")
             except UnicodeDecodeError:
                 raise ValueError("Cannot overwrite non-UTF-8 text with U+FFFD replacement characters. "
-                                 "Supply clean UTF-8 text or convert the original encoding with ssh_bash.") from None
+                                 "Supply clean UTF-8 text or convert the original encoding with bash.") from None
         result = atomic_write(filename, data, original, expected, limit)
         result["created"] = original is None
         return result
@@ -332,14 +342,14 @@ def edit_file(request):
             raise ValueError("Content conflict: file changed since it was read; read it again before editing")
         content = text_from(data)
         if not old:
-            raise ValueError("oldText must not be empty")
+            raise ValueError("old_string must not be empty")
         found = content.count(old)
         if args.get("replaceAll", False):
             if found == 0:
-                raise ValueError("oldText not found; file was not changed")
+                raise ValueError("old_string not found; file was not changed")
         else:
             if found != 1:
-                raise ValueError("Expected exactly one occurrence of oldText, found %d; file was not changed" % found)
+                raise ValueError("Expected exactly one occurrence of old_string, found %d; file was not changed" % found)
         limit = request["maxFileBytes"]
         if len(data) + found * (len(new.encode("utf-8")) - len(old.encode("utf-8"))) > limit:
             raise ValueError("Content exceeds maxFileBytes")

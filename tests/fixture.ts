@@ -121,7 +121,7 @@ export class SshFixture {
     this.config = configSchema.parse({
       sshConfig, compression: false,
       localTransferRoots: [this.transfers],
-      access: { deny: [] },
+      deny: [],
     });
     this.configPath = join(this.root, "config.json");
     await writeFile(this.configPath, JSON.stringify(this.config));

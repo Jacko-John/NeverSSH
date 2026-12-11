@@ -142,7 +142,7 @@ test("unrestricted uploads still require absolute regular files and respect canc
   await mkdir(directory);
   await writeFile(source, "cancelled payload");
   await expect(upload(unrestricted, unrestrictedId, { localPath: "relative-source", remotePath, overwrite: false }))
-    .rejects.toThrow("localPath must be absolute");
+    .rejects.toThrow("local_path must be absolute");
   await expect(upload(unrestricted, unrestrictedId, { localPath: directory, remotePath, overwrite: false }))
     .rejects.toThrow("regular file");
   const controller = new AbortController();

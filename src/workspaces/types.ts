@@ -1,9 +1,5 @@
-/** Domain results for remote project guidance and explicitly selected skill resources. */
+/** Domain results for project guidance, personal profiles, and explicitly selected skills. */
 import type { RemoteResult } from "../ssh/request-channel";
-export type WorkspaceScope = {
-  connection_id?: string | undefined;
-  workspace_id?: string | undefined;
-};
 
 export type Instruction = { path: string; scope: string; sha256: string; content: string };
 export type SkillSummary = {
@@ -28,7 +24,18 @@ export type InstructionDelta = {
   removed: Pick<Instruction, "path" | "scope">[];
 };
 export type InstructionReview = InstructionDelta & { changed: boolean };
-export type LocalProfile = { instructions: string | null; skills: SkillSummary[]; warnings: string[] };
+export type ProfileRule = { path: string; sha256: string; content: string };
+export type ProfileRuleDelta = {
+  updated: ProfileRule[];
+  removed: string[];
+  changed: boolean;
+};
+export type ProfileSnapshot = {
+  rulesDelta: ProfileRuleDelta;
+  catalogChanged: boolean;
+  skills: SkillSummary[];
+  warnings: string[];
+};
 export type WorkspaceRead = {
   args: { requestedPath: string; startLine?: number | undefined; lineCount?: number | undefined };
   observe: () => number;
@@ -37,7 +44,7 @@ export type PreparedScope = {
   connectionId: string; path: string; context?: WorkspaceContext; file?: { value: RemoteResult; observation: number };
 };
 export type SkillRead = {
-  workspace_id?: string; connection_id: string; name: string;
-  path: string; directory: string; execution: "local" | "remote"; content: string; sha256: string;
+  workspace_id?: string; name: string;
+  path: string; directory: string; execution: "local" | "remote" | "host"; content: string; sha256: string;
   resources: string[]; warnings: string[];
 };

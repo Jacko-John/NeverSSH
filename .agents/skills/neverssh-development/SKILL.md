@@ -1,37 +1,30 @@
 ---
 name: neverssh-development
-description: Develop and review NeverSSH using its code conventions, MCP text and image results, and remote-runtime boundaries. Use when changing this repository's source, public interfaces, tests, or development documentation.
+description: Develop and review NeverSSH using its v1.0 architecture, Claude Code safety guardrails, MCP text/image results, and remote-runtime boundaries. Use when changing this repository's source, public interfaces, tests, or development documentation.
 ---
 
 # NeverSSH development
 
-Before changing this repository, read [references/development.md](references/development.md). It records the module boundaries, interface design, code style, and validation workflow, with source-backed examples and incorrect alternatives. Resolve source paths in that reference from the repository root.
+Before changing this repository, read:
+1. [docs/design.md](../../../docs/design.md) — records v1.0 motivation, target agent classes (native coding agents vs capability-limited agents), non-negotiable Claude Code safety guardrails, and architectural decisions.
+2. [references/development.md](references/development.md) — records module boundaries, interface contracts, code style, and validation workflow with concrete examples.
+
+Resolve source paths in both references from the repository root.
 
 ## Interface requirements
 
-- MCP inputs remain strict, schema-validated parameter objects. Reuse shared validators and defaults; published schemas must not introduce the JSON Schema `pattern` keyword.
-- Define every input in `src/mcp/contracts.ts`; use `createToolContracts(maxFileBytes)` so file limits follow the active configuration. MCP registration, generated field tables, and contract tests share these definitions.
-- Tool results use concise readable text; `ssh_read_file` alone may return a native MCP `image` block for raster images detected by content and image outputs saved in a Jupyter notebook. Do not render image data as text, save a local copy, or require SFTP for image reads. Other binary reads remain text errors, and SVG remains UTF-8 text. No tool provides `structuredContent` or `outputSchema`; internal protocols and a remote program's original output retain their own formats.
-- The complete image response must serialize within 9 MiB in addition to the raw file's `maxFileBytes` limit. Deliver workspace rule changes in a separate review response before reading the file. Return a text error directing the caller to reduce the image size when the response exceeds its budget. Do not truncate the image, automatically download it, or record undelivered rules as shown. This limit applies only to results containing images.
-- Keep execution, lifecycle state, and presentation in their existing modules. Follow the task text formatters for output design and the shared error formatter for failures.
-- Preserve program whitespace, actionable handles, continuation hints, and explicit uncertainty. Keep the original operation content blocks in order, including notebook cells and outputs. A short successful Bash command needs only its output and any separate guidance block for its working directory.
+- NeverSSH exposes **9 tools** with no `ssh_` prefix: `host`, `workspace_open`, `skill_read`, `bash`, `task`, `read_file`, `write_file`, `edit_file`, `transfer`. All fields use `snake_case`.
+- MCP inputs remain strict `z.strictObject` schemas without the JSON Schema `pattern` keyword. Define every input in `src/mcp/contracts.ts` via `createToolContracts(maxFileBytes)` so file limits follow active configuration. MCP registration, generated field tables, and contract tests share these definitions.
+- Scoped operations (`bash`, `read_file`, `write_file`, `edit_file`, `transfer`) take a single `target` field accepting a workspace ID (`ws_...`), a host name (`dev-server`, `local`) with lazy connection, or an explicit connection handle (`conn_...`). Never silently reconnect after an unexpected `lost` connection—require explicit `host(action="connect")`.
+- Tool results use concise readable text; `read_file` alone may return native MCP `image` blocks for raster images detected by content and saved Jupyter notebook image outputs (9 MiB serialized response limit in addition to `maxFileBytes`). Never provide `structuredContent` or `outputSchema`.
+- Keep execution, lifecycle state, and presentation in their existing modules. Follow `src/mcp/operation-text.ts`, `src/tasks/text.ts`, `src/workspaces/text.ts`, and `src/errors.ts`. Short successful `bash` commands return only program output plus any separate guidance/profile block.
 
 ## Development workflow
 
-Inspect the nearest registered tool, formatter, contract, and public integration test before extending an interface. Preserve revision checks, atomic commits, bounded resources, cancellation semantics, and local/remote path boundaries. The reference explains these invariants and how to test them.
-
-Keep interface adapters in `src/mcp/`, connections and request protocols in `src/ssh/`, Bash state and text in `src/tasks/`, revisions and transfers in `src/files/`, and workspace state, types, and text in `src/workspaces/`. `src/remote/` contains Python sources and the local bundle definition. `src/runtime.ts` owns shared state; `src/index.ts` owns CLI and stdio lifetime.
-
-Bash, file, and transfer operations select exactly one of `connection_id` and `workspace_id`. Keep rule observation and display history in `src/workspaces/rules.ts`. Record only versions returned by open, Bash, or a paused file operation. File access proceeds after every applicable rule has been shown. Preserve path resolution, read-before-edit and revision checks. Update `skills/neverssh/SKILL.md` when changing the remote development workflow.
-
-Remote project development uses the remote read, write, and edit tools directly; batch changes and code generation run through remote `ssh_bash`. Do not default to local temporary files plus upload or download-edit-upload round trips. Use transfers for existing local files or concrete transfer needs, including tasks that require a local-only tool.
-
-Use `ssh_workspace_open` to refresh Git status and rediscover skills. Set `reread_rules: true` for recovery after context loss. Ordinary refreshes preserve display history. Personal guidance and skills load on local connect independently of project workspaces.
-
-Skills are selected by the catalogued `skill_name`. Use short directory prefixes and, if needed, suffixes for name collisions. Match registered names without interpreting them as paths. The catalog remains fixed until reopening, which rebuilds it and may assign different names.
-
-Discover skills only from configured directories, resolving relative directories once from the workspace root. Defaults are the root's `.agents/skills` and `.claude/skills`. Target-path-based subdirectory skill discovery is unsupported; entering a subdirectory must not add its skills. Continue collecting applicable `AGENTS.md` along target paths.
-
-Use local development tools for a local checkout. Use Bun/Bunx for JavaScript/TypeScript, uv for local Python operations, and `rg -uu` for searches. The shipped remote runtime stays Python 3.8-compatible and standard-library only.
-
-Keep schemas, readable output examples, and interface documentation aligned. Run checks appropriate to the change as described in the reference, then review the diff and remove temporary artifacts.
+- Preserve every Claude Code guardrail documented in `docs/design.md`: Read-before-Edit (`PARTIAL` does not unlock edit; qualifying single-file `bash` views count), >256 KiB read refusal (including byte size and line count), `WORKSPACE_RULES_CHANGED` and `PROFILE_RULES_CHANGED` gates before file/transfer payload access, atomic commits, bounded resources, and local/remote path boundaries.
+- Keep three capability switches orthogonal in `src/config.ts` (`local`, `profile`, `destructiveHints`) with CLI overrides (`--local`, `--profile`, `--standalone`, `--no-destructive-hints`); default config lives at `~/.neverssh/config.json`.
+- Personal profile (`src/workspaces/profile.ts`) defaults strictly to `~/.neverssh/AGENTS.md` and `~/.neverssh/skills`, runs on the MCP host independently of `local`, delivers once per session (or on change / `reread_profile` / `reread_rules`), and serves `skill_read` when `target` is omitted.
+- Local host (`src/ssh/local.ts`) runs the identical Python worker protocol, prefers local `python3` (>= 3.8) before falling back to offline `uv`, and performs single-stage local transfers.
+- Remote runtime (`src/remote/*.py`) stays Python 3.8-compatible and standard-library only. Archive session directories keep bare 8-hex IDs for archive format 1 compatibility with `0.x` workers.
+- Use Bun/Bunx for JavaScript/TypeScript, uv for local Python operations, and `rg -uu` for searches. Update `skills/neverssh/SKILL.md` and run `bun run docs:sync` when changing tool contracts or workflow.
+- Run `bun run check`, `bun run docs:check`, `bun test`, `bun run build`, and `git diff --check` before finishing.

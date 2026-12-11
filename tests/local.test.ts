@@ -1,8 +1,8 @@
-/** Exercise the real agent launcher using an isolated home and SSH/SFTP tripwires. */
+/** Exercise local host mode, decoupled personal profiles, and capability flags end to end. */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SshFixture } from "./fixture";
@@ -53,24 +53,25 @@ function field(text: string, expression: RegExp): string {
 for (const enableLocal of [false, true]) {
   for (const noHints of [false, true]) {
     test(`launcher flags are independent: local=${enableLocal}, no-destructive-hints=${noHints}`, async () => {
-      await launch([...(enableLocal ? ["--enable-local"] : []), ...(noHints ? ["--no-destructive-hints"] : [])]);
+      await launch([...(enableLocal ? ["--local"] : []), ...(noHints ? ["--no-destructive-hints"] : [])]);
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(15);
-      const mutating = new Set(["ssh_bash", "ssh_close", "ssh_download", "ssh_edit_file", "ssh_task_stop", "ssh_upload", "ssh_write_file"]);
+      expect(tools).toHaveLength(9);
+      const readOnly = new Set(["read_file", "workspace_open", "skill_read"]);
       for (const tool of tools) {
         expect(tool.annotations, tool.name).toEqual({
-          destructiveHint: !noHints && mutating.has(tool.name),
-          readOnlyHint: !mutating.has(tool.name) && tool.name !== "ssh_connect", openWorldHint: true,
+          destructiveHint: !noHints && !readOnly.has(tool.name),
+          readOnlyHint: readOnly.has(tool.name),
+          openWorldHint: true,
         });
       }
-      expect(await call("ssh_discover")).toBe(enableLocal ? "local" : "No SSH candidates found.");
+      expect(await call("host")).toBe(enableLocal ? "local" : "No hosts available.");
       expect(await Bun.file(join(home, "openssh-called")).exists()).toBe(false);
     });
   }
 }
 
-test("local connect loads the rules and catalog, refreshes skills, and keeps project files in their own workspace", async () => {
-  await launch(["--enable-local"]);
+test("standalone mode delivers personal profile once, updates on change, and supports lazy local workspaces", async () => {
+  await launch(["--standalone"]);
   const profile = join(home, ".neverssh");
   const skill = join(profile, "skills", "review");
   await mkdir(join(skill, "references"), { recursive: true });
@@ -78,140 +79,277 @@ test("local connect loads the rules and catalog, refreshes skills, and keeps pro
   await writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: Review the project.\n---\nRead the local checklist.\n");
   await writeFile(join(skill, "references", "check.md"), "Check the diff.\n");
 
-  const connected = await call("ssh_connect", { host: "local" });
-  const connection_id = field(connected, /^Connection: ([a-f0-9]{8})$/m);
-  expect(connected).not.toMatch(/workspace|ws_[0-9a-f]{8}|[0-9a-f]{64}/i);
-  expect(connected).toContain("~/.neverssh/AGENTS.md");
-  expect(connected).toContain("Run the local checks.");
-  expect(connected).toContain("- review: Review the project.");
-  expect(connected).not.toContain("Read the local checklist.");
-  const selected = { connection_id, skill_name: "review" };
-  const personal = await call("ssh_skill_read", selected);
+  // First host list delivers personal rules and skills once.
+  const firstList = await call("host");
+  expect(firstList).toContain("local");
+  expect(firstList).toContain("Personal instructions:");
+  expect(firstList).toContain("Run the local checks.");
+  expect(firstList).toContain("Personal skills:");
+  expect(firstList).toContain("- review: Review the project.");
+  expect(firstList).not.toContain("Read the local checklist.");
+
+  // Subsequent unchanged calls do not repeat the personal profile.
+  const secondList = await call("host");
+  expect(secondList).toBe("local");
+
+  // Personal skills work without passing any connection or workspace target.
+  const personal = await call("skill_read", { skill_name: "review" });
   expect(personal).toContain("Read the local checklist.");
-  expect(personal).toContain("Connection: " + connection_id);
+  expect(personal).toContain("Scope: personal");
   expect(personal).not.toMatch(/Workspace:|workspace_rules_ack|[0-9a-f]{64}/);
-  expect(await call("ssh_skill_read", { ...selected, resource: "references/check.md" })).toContain("Check the diff.");
-  expect(await call("ssh_skill_read", { ...selected, resource: "../../AGENTS.md" }, true)).toContain("Error:");
+  expect(await call("skill_read", { skill_name: "review", resource: "references/check.md" })).toContain("Check the diff.");
+  expect(await call("skill_read", { skill_name: "review", resource: "../../AGENTS.md" }, true)).toContain("Error:");
 
+  // Updating a skill updates the catalog on the next list without re-dumping unchanged rules.
   await writeFile(join(skill, "SKILL.md"), "---\nname: review\ndescription: Updated catalog.\n---\nUpdated checklist.\n");
-  const refreshes = await Promise.all(Array.from({ length: 6 }, () => call("ssh_connect", { host: "local" })));
-  for (const refreshed of refreshes) {
-    expect(refreshed).not.toMatch(/Workspace:|workspace_rules_ack/);
-    expect(refreshed).toContain("Connection: " + connection_id);
-    expect(refreshed).toContain("Run the local checks.");
-    expect(refreshed).toContain("- review: Updated catalog.");
-  }
-  expect(await call("ssh_skill_read", selected)).toContain("Updated checklist.");
+  const refreshed = await call("host");
+  expect(refreshed).toContain("- review: Updated catalog.");
+  expect(refreshed).not.toContain("Run the local checks.");
+  expect(await call("skill_read", { skill_name: "review" })).toContain("Updated checklist.");
 
+  // reread_profile recovers full personal rules and catalog after context loss.
+  const recovered = await call("host", { action: "list", reread_profile: true });
+  expect(recovered).toContain("Run the local checks.");
+  expect(recovered).toContain("- review: Updated catalog.");
+
+  // workspace_open lazily connects to "local" in one step.
   const project = join(home, "project");
   await mkdir(project);
   await writeFile(join(project, "AGENTS.md"), "Use the project tests.\n");
   await writeFile(join(project, "sample.txt"), "before");
-  const opened = await call("ssh_workspace_open", { connection_id, path: project });
+  const opened = await call("workspace_open", { target: "local", path: project });
   expect(opened).toContain("Local root: " + project);
-  const scope = { workspace_id: field(opened, /^Workspace: (ws_[a-f0-9]{8})$/m) };
-  const file = { ...scope, file_path: "sample.txt" };
-  const edit = { ...file, old_string: "before", new_string: "after" };
   expect(opened).toContain("Use the project tests.");
-  expect(opened).not.toMatch(/workspace_rules_ack|[0-9a-f]{64}/);
-  expect(await call("ssh_edit_file", edit, true)).toContain("FILE_NOT_READ");
-  expect(await call("ssh_read_file", file)).toContain("before");
-  await call("ssh_edit_file", edit);
+  const ws = field(opened, /^Workspace: (ws_[a-f0-9]{8})$/m);
+  const file = { target: ws, file_path: "sample.txt" };
+  const edit = { ...file, old_string: "before", new_string: "after" };
+  expect(await call("edit_file", edit, true)).toContain("FILE_NOT_READ");
+  expect(await call("read_file", file)).toContain("before");
+  await call("edit_file", edit);
   expect(await readFile(join(project, "sample.txt"), "utf8")).toBe("after");
-  await call("ssh_write_file", { ...scope, file_path: "new.txt", content: "saved" });
-  expect(await call("ssh_bash", { ...scope, command: "pwd; cat new.txt" })).toBe(project + "\nsaved");
-  const background = await call("ssh_bash", { connection_id, command: "sleep 20", run_in_background: true });
-  const task = { task_id: field(background, /^Task: (task_[a-f0-9]{8})/m) };
-  expect(await call("ssh_task_list", { connection_id })).toContain(task.task_id);
-  expect(await call("ssh_task_stop", task)).toContain("(stopped)");
-  expect(await call("ssh_task_output", { ...task, wait_seconds: -1 })).toContain("(stopped)");
-  expect(await call("ssh_sessions")).toContain("@local (local process)");
-  expect(await call("ssh_close", { connection_id })).toContain("local cleanup confirmed");
-  expect(await call("ssh_sessions")).toBe("No active connections.");
-  expect(await call("ssh_skill_read", selected, true)).toContain("CONNECTION_LOST");
+  await call("write_file", { target: ws, file_path: "new.txt", content: "saved" });
+  expect(await call("bash", { target: ws, command: "pwd; cat new.txt" })).toBe(project + "\nsaved");
+
+  const background = await call("bash", { target: "local", command: "sleep 20", run_in_background: true });
+  const task_id = field(background, /^Task: (task_[a-f0-9]{8})/m);
+  expect(await call("task", { action: "list", target: "local" })).toContain(task_id);
+  expect(await call("task", { action: "stop", task_id })).toContain("(stopped)");
+  expect(await call("task", { action: "output", task_id, wait_seconds: -1 })).toContain("(stopped)");
+  expect(await call("host")).toContain("local  connected");
+  expect(await call("host", { action: "close", target: "local" })).toContain("local cleanup confirmed");
+  expect(await call("host")).toBe("local");
+
+  // Personal skill reading remains available even after closing the local worker connection.
+  expect(await call("skill_read", { skill_name: "review" })).toContain("Updated checklist.");
   expect(await Bun.file(join(home, "openssh-called")).exists()).toBe(false);
 }, 20000);
 
-test("an empty home supports local binary upload and download with normal staging and limits", async () => {
+test("profile file-access gate pauses with PROFILE_RULES_CHANGED before touching a file when personal rules are unseen", async () => {
+  await launch(["--standalone"]);
+  const profile = join(home, ".neverssh");
+  await mkdir(profile, { recursive: true });
+  await writeFile(join(profile, "AGENTS.md"), "Never touch secrets.\n");
+  const sample = join(home, "hello.txt");
+  await writeFile(sample, "hello");
+
+  const paused = await call("read_file", { target: "local", file_path: sample }, true);
+  expect(paused).toContain("PROFILE_RULES_CHANGED");
+  expect(paused).toContain("Never touch secrets.");
+  expect(paused).not.toContain("     1\thello");
+
+  // Retrying after delivery reads the file directly.
+  expect(await call("read_file", { target: "local", file_path: sample })).toContain("hello");
+
+  // Editing personal rules re-triggers the gate once before the next file operation.
+  await writeFile(join(profile, "AGENTS.md"), "Updated personal rule.\n");
+  const updatedPause = await call("read_file", { target: "local", file_path: sample }, true);
+  expect(updatedPause).toContain("PROFILE_RULES_CHANGED");
+  expect(updatedPause).toContain("Updated personal rule.");
+  expect(await call("read_file", { target: "local", file_path: sample })).toContain("hello");
+}, 15000);
+
+test("an empty home supports local single-stage binary upload and download with staging and limits", async () => {
   const maxTransferBytes = 512 * 1024;
-  await launch(["--enable-local"], { access: { allow: [{ host: "local" }] }, maxTransferBytes });
-  expect(await call("ssh_discover")).toBe("local");
+  await launch(["--local"], { allow: ["local"], maxTransferBytes });
+  expect(await call("host")).toBe("local");
   for (const options of [{ user: "somebody" }, { port: 2222 }]) {
-    expect(await call("ssh_connect", { host: "local", ...options }, true)).toContain("INVALID_LOCAL_TARGET");
+    expect(await call("host", { action: "connect", target: "local", ...options }, true)).toContain("INVALID_LOCAL_TARGET");
   }
-  const connected = await call("ssh_connect", { host: "local" });
-  expect(connected).toMatch(/^Connection: [a-f0-9]{8}$/);
-  const connection_id = field(connected, /^Connection: ([a-f0-9]{8})$/m);
   const source = join(home, "transfers", "in [1].bin");
   const destination = join(home, "transfers", "out #2.bin");
   const bytes = Buffer.alloc(maxTransferBytes, Buffer.from([0, 255, 1, 128]));
   await writeFile(source, bytes);
-  const paths = { connection_id, remotePath: "~/work/out [1].bin" };
-  const upload = { ...paths, localPath: source };
-  const pending = await call("ssh_upload", { ...upload, wait_seconds: 0 });
+  const base = { target: "local", remote_path: "~/work/out [1].bin" };
+  const pending = await call("transfer", { ...base, direction: "upload", local_path: source, wait_seconds: 0 });
   const task_id = field(pending, /^Task: (task_[a-f0-9]{8})/m);
-  expect(await call("ssh_task_output", { task_id, wait_seconds: -1 })).toContain("Uploaded");
+  expect(await call("task", { action: "output", task_id, wait_seconds: -1 })).toContain("Uploaded");
   expect(await readFile(join(home, "work", "out [1].bin"))).toEqual(bytes);
-  expect(await call("ssh_upload", upload, true)).toContain("File exists");
-  expect(await call("ssh_download", { ...paths, localPath: destination })).toContain("Downloaded");
+  expect(await call("transfer", { ...base, direction: "upload", local_path: source }, true)).toContain("File exists");
+  expect(await call("transfer", { ...base, direction: "download", local_path: destination })).toContain("Downloaded");
   expect(await readFile(destination)).toEqual(bytes);
-  expect(await call("ssh_download", { ...paths, localPath: destination }, true)).toContain("exists");
-  expect(await call("ssh_download", { ...paths, localPath: join(home, "outside") }, true)).toContain("outside localTransferRoots");
+  expect(await call("transfer", { ...base, direction: "download", local_path: destination }, true)).toContain("exists");
+  expect(await call("transfer", { ...base, direction: "download", local_path: join(home, "outside") }, true)).toContain("outside localTransferRoots");
   await writeFile(source, Buffer.alloc(maxTransferBytes + 1));
-  expect(await call("ssh_upload", { ...upload, overwrite: true }, true)).toContain("maxTransferBytes");
+  expect(await call("transfer", { ...base, direction: "upload", local_path: source, overwrite: true }, true)).toContain("maxTransferBytes");
   expect(await readFile(join(home, "work", "out [1].bin"))).toEqual(bytes);
-  await call("ssh_close", { connection_id });
+  expect(await call("transfer", { ...base, direction: "upload", local_path: source, remote_path: "~/new-parent/out" }, true)).toContain("maxTransferBytes");
+  expect(await stat(join(home, "new-parent")).catch(() => null)).toBeNull();
+  await call("host", { action: "close", target: "local" });
   expect(await Bun.file(join(home, "openssh-called")).exists()).toBe(false);
 }, 15000);
 
 test("local access rules apply before startup and an SSH alias named local stays usable without the flag", async () => {
   await writeFile(join(home, "ssh_config"), "Host local\n  HostName fixture.invalid\n");
-  await launch(["--enable-local"], { access: { deny: [{ host: "local" }] } });
-  expect(await call("ssh_discover")).toBe("No SSH candidates found.");
-  expect(await call("ssh_connect", { host: "local" }, true)).toContain("TARGET_DENIED");
+  await launch(["--local"], { deny: ["local"] });
+  expect(await call("host")).toBe("No hosts available.");
+  expect(await call("host", { action: "connect", target: "local" }, true)).toContain("TARGET_DENIED");
   expect(await Bun.file(join(home, "openssh-called")).exists()).toBe(false);
   await client.close();
   client = new Client({ name: "ssh-only-test", version: "1" });
   await launch([]);
-  expect(await call("ssh_discover")).toBe("local");
-  expect(await call("ssh_connect", { host: "local" }, true)).toContain("SSH_FAILED");
+  expect(await call("host")).toBe("local");
+  expect(await call("host", { action: "connect", target: "local" }, true)).toContain("SSH_FAILED");
   expect(await readFile(join(home, "openssh-called"), "utf8")).toContain("/bin/ssh");
 });
 
-test("invalid first-connect guidance retires the unpublished worker and a failed refresh preserves a live connection", async () => {
-  await launch(["--enable-local"]);
+test("unreadable personal profile fails closed without breaking an existing local connection", async () => {
+  await launch(["--standalone"]);
   const rule = join(home, ".neverssh", "AGENTS.md");
   await mkdir(rule, { recursive: true });
-  expect(await call("ssh_connect", { host: "local" }, true)).toContain("AGENTS.md");
-  expect(await call("ssh_sessions")).toBe("No active connections.");
+  expect(await call("host", { action: "list" }, true)).toContain("AGENTS.md");
   await rmdir(rule);
   await writeFile(rule, "Fixed guidance.\n");
-  const connected = await call("ssh_connect", { host: "local" });
-  const connection_id = field(connected, /^Connection: ([a-f0-9]{8})$/m);
+  const connected = await call("host", { action: "connect", target: "local" });
+  expect(connected).toContain("Connected: local");
   expect(connected).toContain("Fixed guidance.");
   await unlink(rule);
   await mkdir(rule);
-  expect(await call("ssh_connect", { host: "local" }, true)).toContain("AGENTS.md");
-  expect(await call("ssh_bash", { connection_id, command: "printf ready" })).toBe("ready");
-  expect(await call("ssh_sessions")).toContain(connection_id);
+  expect(await call("host", { action: "list" }, true)).toContain("AGENTS.md");
+  await rmdir(rule);
+  const removed = await call("bash", { target: "local", command: "printf ready" });
+  expect(removed).toContain("ready");
+  expect(removed).toContain("Personal instructions removed:");
+  expect(await call("bash", { target: "local", command: "printf ready" })).toBe("ready");
 }, 15000);
 
-test("one stdio client can use both the local worker and an authenticated SSH connection", async () => {
+test("a profile error precedes Bash effects and leaves project rules pending for the first successful open", async () => {
+  await launch(["--standalone"]);
+  const profileRule = join(home, ".neverssh", "AGENTS.md");
+  const project = join(home, "project");
+  await mkdir(profileRule, { recursive: true });
+  await mkdir(project);
+  await writeFile(join(project, "AGENTS.md"), "Keep the project checklist.\n");
+  const opened = { target: "local", path: project };
+  expect(await call("workspace_open", opened, true)).toContain("PROFILE_UNAVAILABLE");
+  expect(await call("bash", { target: "local", command: "printf run >> attempts" }, true)).toContain("PROFILE_UNAVAILABLE");
+  expect(await call("bash", { target: "local", command: "printf run >> attempts", run_in_background: true }, true)).toContain("PROFILE_UNAVAILABLE");
+  expect(await call("task", { action: "list" })).toBe("No tasks.");
+  expect(await stat(join(home, "attempts")).catch(() => null)).toBeNull();
+  await rmdir(profileRule);
+  expect(await call("workspace_open", opened)).toContain("Keep the project checklist.");
+  expect(await call("workspace_open", opened)).toContain("already shown");
+  await call("bash", { target: "local", command: "printf run >> attempts" });
+  expect(await readFile(join(home, "attempts"), "utf8")).toBe("run");
+  expect(await call("bash", { target: "local", command: "mkdir .neverssh/AGENTS.md && printf finished" })).toBe("finished");
+  expect(await call("host", {}, true)).toContain("PROFILE_UNAVAILABLE");
+});
+
+test("personal guidance preserves literal whitespace and announces removal of the last skill once", async () => {
+  await launch(["--standalone"]);
+  const directory = join(home, ".neverssh");
+  const skill = join(directory, "skills", "example");
+  await mkdir(skill, { recursive: true });
+  const literal = "Preserve this example.\n\nstart\n\n\nend\n";
+  await writeFile(join(directory, "rules.md"), literal);
+  await symlink("rules.md", join(directory, "AGENTS.md"));
+  await writeFile(join(skill, "SKILL.md"), "---\nname: example\ndescription: One example.\n---\nBody.\n");
+  const first = await call("host");
+  expect(first).toContain(literal);
+  expect(first).toContain("- example: One example.");
+  await rm(skill, { recursive: true });
+  expect(await call("host")).toContain("Personal skills: none.");
+  expect(await call("host")).toBe("local");
+  expect(await call("skill_read", { skill_name: "example" }, true)).toContain("SKILL_NOT_FOUND");
+});
+
+test("configured personal rules must resolve inside their own directory", async () => {
+  const directory = join(home, "my-profile");
+  await mkdir(directory);
+  const rule = join(directory, "instructions");
+  await symlink("..", rule);
+  await launch([], { profile: { rules: [rule], skills: [] } });
+  expect(await call("host", {}, true)).toContain("outside their configured directory");
+  await unlink(rule);
+  await writeFile(join(directory, "team.md"), "Use the team checklist.\n");
+  await symlink("team.md", rule);
+  expect(await call("host")).toContain("Use the team checklist.");
+});
+
+test("personal profile works on a remote SSH host without enabling or connecting to local", async () => {
   const remote = new SshFixture();
   try {
     await remote.start();
     for (const name of ["ssh", "sftp"]) await unlink(join(home, "bin", name));
-    await launch(["--enable-local", "--no-destructive-hints"], { sshConfig: remote.config.sshConfig });
-    const connected = await call("ssh_connect", { host: "local" });
-    const localId = field(connected, /^Connection: ([a-f0-9]{8})$/m);
-    const remoteResult = await call("ssh_connect", { host: "fixture" });
-    const remoteId = field(remoteResult, /^Connection: ([a-f0-9]{8})$/);
-    expect(remoteId).not.toBe(localId);
-    expect(await call("ssh_skill_read", { connection_id: remoteId, skill_name: "review" }, true)).toContain("INVALID_SCOPE");
-    expect(await call("ssh_bash", { connection_id: remoteId, command: "pwd" })).toBe(remote.workspace + "\n");
-    expect(await call("ssh_bash", { connection_id: localId, command: "pwd" })).toBe(home + "\n");
-    await call("ssh_close", { connection_id: localId });
-    expect(await call("ssh_bash", { connection_id: remoteId, command: "printf connected" })).toBe("connected");
-    await call("ssh_close", { connection_id: remoteId });
+    const profile = join(home, ".neverssh");
+    await mkdir(join(profile, "skills", "triage"), { recursive: true });
+    await writeFile(join(profile, "AGENTS.md"), "Always inspect logs first.\n");
+    await writeFile(join(profile, "skills", "triage", "SKILL.md"), "---\nname: triage\ndescription: Triage incidents.\n---\nCheck stderr first.\n");
+
+    await launch(["--profile", "--no-destructive-hints"], { sshConfig: remote.config.sshConfig });
+    const opened = await call("workspace_open", { target: "fixture", path: remote.workspace });
+    expect(opened).toContain("Always inspect logs first.");
+    expect(opened).toContain("- triage: Triage incidents.");
+    const skill = await call("skill_read", { skill_name: "triage" });
+    expect(skill).toContain("Check stderr first.");
+    expect(skill).toContain("Host source:");
+    expect(await call("bash", { target: "fixture", command: "pwd" })).toBe(remote.workspace + "\n");
+    await call("host", { action: "close", target: "fixture" });
   } finally { await remote.close(); }
 }, 20000);
+
+test("one stdio client routes the local worker and the SSH alias LOCAL independently", async () => {
+  const remote = new SshFixture();
+  try {
+    await remote.start();
+    for (const name of ["ssh", "sftp"]) await unlink(join(home, "bin", name));
+    const config = (await readFile(remote.config.sshConfig!, "utf8")).replace("Host fixture ", "Host LOCAL fixture ");
+    await writeFile(join(home, "ssh_config"), config);
+    await launch(["--local", "--no-destructive-hints"]);
+    expect(await call("bash", { target: "LOCAL", command: "pwd" })).toBe(remote.workspace + "\n");
+    expect(await call("bash", { target: "local", command: "pwd" })).toBe(home + "\n");
+    const hosts = await call("host");
+    expect(field(hosts, /^local  connected  (conn_\w+)/m)).not.toBe(field(hosts, /^LOCAL  connected  (conn_\w+)/m));
+    await call("host", { action: "close", target: "local" });
+    expect(await call("bash", { target: "LOCAL", command: "pwd" })).toBe(remote.workspace + "\n");
+    await call("host", { action: "close", target: "LOCAL" });
+  } finally { await remote.close(); }
+}, 20000);
+
+test("connect timeout during local Python probe stops immediately without falling back to uv", async () => {
+  await writeFile(join(home, "bin", "python3"), '#!/bin/sh\nexec sleep 10\n', { mode: 0o700 });
+  await writeFile(join(home, "bin", "uv"), '#!/bin/sh\necho called > "$HOME/uv-called"\nexit 1\n', { mode: 0o700 });
+  await launch(["--local"]);
+  expect(await call("host", { action: "connect", target: "local", timeout_seconds: 1 }, true)).toContain("CONNECT_TIMEOUT");
+  expect(await Bun.file(join(home, "uv-called")).exists()).toBe(false);
+}, 10000);
+
+test("default config loads automatically from ~/.neverssh/config.json without --config", async () => {
+  await mkdir(join(home, ".neverssh"), { recursive: true });
+  await writeFile(join(home, ".neverssh", "config.json"), JSON.stringify({
+    sshConfig: join(home, "ssh_config"),
+    local: true,
+    profile: true,
+    destructiveHints: false,
+  }));
+  await writeFile(join(home, ".neverssh", "AGENTS.md"), "Auto-loaded home config rule.\n");
+  const entry = process.env.NEVERSSH_TEST_ENTRYPOINT;
+  await client.connect(new StdioClientTransport({
+    command: entry ? process.execPath : launcher, args: [...(entry ? [resolve(entry)] : [])], cwd: "/tmp",
+    env: { HOME: home, PATH: `${home}/bin:${process.env.PATH}` },
+  }));
+  const { tools } = await client.listTools();
+  expect(tools.every(tool => tool.annotations?.destructiveHint === false)).toBe(true);
+  const listed = await call("host");
+  expect(listed).toContain("local");
+  expect(listed).toContain("Auto-loaded home config rule.");
+});

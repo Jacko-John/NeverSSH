@@ -1,7 +1,9 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /** CLI entry point: stdio MCP by default, or an explicit connection diagnostic. */
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { loadConfig } from "./config";
+import { defaultConfigPath, loadConfig } from "./config";
 import { createServer } from "./mcp/server";
 import { Runtime } from "./runtime";
 import { SERVER_VERSION } from "./remote/bundle";
@@ -13,21 +15,23 @@ async function main(): Promise<void> {
     console.log(`NeverSSH: MCP tools for development over SSH or on this machine
 
 Usage:
-  neverssh [--config FILE] [--enable-local] [--no-destructive-hints]
-  neverssh doctor [host] [--config FILE] [--enable-local]
+  neverssh [--config FILE] [--local] [--profile] [--standalone] [--no-destructive-hints]
+  neverssh doctor [host] [--config FILE] [--local] [--standalone]
 
---enable-local           Offer host "local" using the current OS account, uv, Python 3.8+, and Bash.
+--local                  Expose host "local" using the current OS account, Python 3.8+, and Bash.
+--profile                Load personal rules (~/.neverssh/AGENTS.md) and skills (~/.neverssh/skills).
+--standalone             Shorthand for --local --profile.
 --no-destructive-hints   Publish destructiveHint=false for every MCP tool.
---config FILE            Load FILE. NEVERSSH_CONFIG also selects a configuration file.
-                         The implicit ./neverssh.config.json is optional.
+--config FILE            Load FILE (default: ~/.neverssh/config.json if present; NEVERSSH_CONFIG overrides).
 SSH targets use local OpenSSH and remote Python 3.8+.
 Without a host, doctor lists candidates without connecting.`);
     return;
   }
   if (argv.length === 1 && argv[0] === "--version") { console.log(SERVER_VERSION); return; }
-  let filename = process.env.NEVERSSH_CONFIG ?? "neverssh.config.json";
+  let filename = process.env.NEVERSSH_CONFIG ?? defaultConfigPath();
   let optionalConfig = process.env.NEVERSSH_CONFIG === undefined;
   let enableLocal = false;
+  let enableProfile = false;
   let noDestructiveHints = false;
   const positional: string[] = [];
   for (let index = 0; index < argv.length; index++) {
@@ -36,13 +40,19 @@ Without a host, doctor lists candidates without connecting.`);
       if (!argv[index + 1]) throw new Error("--config requires a filename");
       filename = argv[++index]!;
       optionalConfig = false;
-    } else if (value === "--enable-local") enableLocal = true;
+    } else if (value === "--local") enableLocal = true;
+    else if (value === "--profile") enableProfile = true;
+    else if (value === "--standalone") { enableLocal = true; enableProfile = true; }
     else if (value === "--no-destructive-hints") noDestructiveHints = true;
     else if (value.startsWith("-")) throw new Error(`Unknown option: ${value}`);
     else positional.push(value);
   }
   if (positional.length && (positional[0] !== "doctor" || positional.length > 2)) throw new Error("Expected doctor [host], or no command for MCP stdio");
-  const runtime = new Runtime(await loadConfig(filename, optionalConfig), { enableLocal, noDestructiveHints });
+  const config = await loadConfig(filename, optionalConfig);
+  if (enableLocal) config.local = true;
+  if (enableProfile) config.profile.enabled = true;
+  if (noDestructiveHints) config.destructiveHints = false;
+  const runtime = new Runtime(config);
   if (positional[0] === "doctor") {
     try {
       const host = positional[1];
@@ -74,6 +84,16 @@ Without a host, doctor lists candidates without connecting.`);
   for (const event of ["SIGINT", "SIGTERM"] as const) process.once(event, () => { void shutdown().catch((error) => console.error(error.message)); });
 }
 
-if (import.meta.main) {
+function isEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntrypoint()) {
   main().catch((error) => { console.error(`NeverSSH: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; });
 }

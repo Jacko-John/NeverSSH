@@ -4,7 +4,7 @@ import { z } from "zod";
 import { cleanString } from "../config";
 import { MAX_KNOWN_RULES } from "./rules";
 
-export const absolutePath = cleanString.max(4096).refine((value) => posix.isAbsolute(value), "Expected an absolute remote path");
+export const absolutePath = cleanString.max(4096).refine((value) => posix.isAbsolute(value), "Expected an absolute path");
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const warnings = z.array(z.string().max(8192)).max(2048);
 const skillFiles = z.array(z.strictObject({ path: absolutePath, scope: absolutePath, content: z.string().max(65536) })).max(128);
@@ -23,12 +23,9 @@ export const remoteSkillSchema = z.strictObject({
   path: absolutePath, directory: absolutePath, content: z.string().max(131072), sha256: digest,
   resources: z.array(cleanString.max(4096)).max(128), warnings,
 });
-export const localProfileSchema = z.strictObject({
-  instructions: z.string().max(131072).nullable(), skill_files: skillFiles, warnings,
-});
 export type RemoteContext = z.infer<typeof remoteContextSchema>;
 
-/** Compare remote POSIX ancestry without claiming an operating-system sandbox. */
+/** Compare POSIX ancestry without claiming an operating-system sandbox. */
 export function within(root: string, path: string): boolean {
   const relative = posix.relative(root, path);
   return relative !== ".." && !relative.startsWith("../") && !posix.isAbsolute(relative);

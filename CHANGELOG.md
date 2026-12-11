@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.0
+
+### Breaking changes
+
+- Replaced the 15 `ssh_*` tools with 9 host-agnostic tools: `host`, `workspace_open`, `skill_read`, `bash`, `task`, `read_file`, `write_file`, `edit_file`, and `transfer`.
+- Replaced mutually exclusive `connection_id` / `workspace_id` fields with a single `target` field accepting a workspace ID (`ws_...`), a host name with lazy connection (`dev-server`, `local`), or an explicit connection handle (`conn_...`). Unexpected `lost` connections still refuse silent reconnect until reconnected with `host(action="connect")`.
+- Consolidated `ssh_upload` and `ssh_download` into `transfer` with unified `snake_case` parameters (`local_path`, `remote_path`, `expected_sha256`).
+- Consolidated `ssh_discover`, `ssh_connect`, `ssh_sessions`, and `ssh_close` into `host`, and `ssh_task_output`, `ssh_task_stop`, and `ssh_task_list` into `task`.
+- Removed `workspace_rules_ack` tokens; rule display history is tracked server-side.
+
+### Added & Improved
+
+- Simplified configuration (`~/.neverssh/config.json` by default) with flat `local`, `profile` (`boolean | { enabled?, rules?, skills? }`), `destructiveHints`, `allow`/`deny` (with string host shorthands), readable byte sizes (`"4MB"`, `"64GB"`), and concise CLI flags (`--local`, `--profile`, `--standalone`, `--no-destructive-hints`).
+- Decoupled personal rules (`~/.neverssh/AGENTS.md`) and personal skills (`~/.neverssh/skills`) from `local` connections: delivered once per session with `PROFILE_RULES_CHANGED` gating and readable across any host via `skill_read({skill_name})`.
+- Local host startup now prefers system `python3` (>= 3.8) before falling back to offline `uv`, and local transfers perform a single staged streaming pass with SHA-256 verification.
+- Over-256 KiB `read_file` refusals now report the file's byte size and line count for accurate paging.
+- Added Node.js >= 22 runtime support alongside Bun >= 1.3: removed Bun-only runtime APIs from `src/`, switched `bun run build` to `--target=node`, and updated `bin/neverssh` to prefer Node.js >= 22 with automatic fallback to Bun.
+- Added [docs/design.md](docs/design.md) documenting v1.0 motivation, agent modes, and non-negotiable Claude Code safety guardrails.
+
 ## 0.10.0
 
 ### Upgrade notes

@@ -33,7 +33,7 @@ export function retryInspection(): ToolError {
 }
 
 function historyFull(): ToolError {
-  return new ToolError("WORKSPACE_REOPEN_REQUIRED", "Instruction delivery history is full. Reopen the project with ssh_workspace_open before continuing. Nothing was executed.");
+  return new ToolError("WORKSPACE_REOPEN_REQUIRED", "Instruction delivery history is full. Reopen the project with workspace_open before continuing. Nothing was executed.");
 }
 
 export class WorkspaceRules {

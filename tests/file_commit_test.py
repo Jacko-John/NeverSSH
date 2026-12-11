@@ -128,9 +128,9 @@ class FileCommitTests(unittest.TestCase):
         target = self.root / "pages.txt"
         target.write_bytes(("header\n" + line * 4 + "\ntail").encode("utf-8"))
         for args in ({}, {"lineCount": 6}, {"lineCount": 100}):
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "Whole-file read.*offset and limit"):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, r"Whole-file read exceeds 256 KiB \([^,]+, 7 lines\).*offset and limit"):
                 file_ops.dispatch(self.request("read", path=target.name, startLine=2, **args))
-        with self.assertRaisesRegex(ValueError, "narrower range.*rg through ssh_bash"):
+        with self.assertRaisesRegex(ValueError, r"file is [^,]+, 7 lines.*narrower range.*rg through bash"):
             file_ops.dispatch(self.request("read", path=target.name, startLine=2, lineCount=5))
 
         page = file_ops.dispatch(self.request("read", path=target.name, startLine=2, lineCount=4))
@@ -149,7 +149,7 @@ class FileCommitTests(unittest.TestCase):
     def test_one_oversized_line_in_a_subset_also_returns_the_range_error(self):
         target = self.root / "long-line.txt"
         target.write_bytes(b"header\n" + b"x" * (256 * 1024) + b"\nlast\n")
-        with self.assertRaisesRegex(ValueError, "narrower range.*rg through ssh_bash"):
+        with self.assertRaisesRegex(ValueError, r"file is [^,]+, 3 lines.*narrower range.*rg through bash"):
             file_ops.dispatch(self.request("read", path=target.name, startLine=2, lineCount=1))
 
     def test_pdf_paths_and_pdf_headers_are_refused_as_binary(self):
@@ -159,9 +159,9 @@ class FileCommitTests(unittest.TestCase):
                            ("misnamed.ipynb", b"%PDF-1.4\n")):
             with self.subTest(name=name):
                 (self.root / name).write_bytes(data)
-                with self.assertRaisesRegex(ValueError, r"Binary file \(\.pdf\).*ssh_bash"):
+                with self.assertRaisesRegex(ValueError, r"Binary file \(\.pdf\).*bash"):
                     file_ops.dispatch(self.request("read", path=name))
-                with self.assertRaisesRegex(ValueError, "use ssh_upload"):
+                with self.assertRaisesRegex(ValueError, r'use transfer\(direction="upload", overwrite=true\)'):
                     file_ops.dispatch(self.request("write", path=name, base64="YQ=="))
 
     def test_image_signature_still_wins_over_pdf_extension(self):

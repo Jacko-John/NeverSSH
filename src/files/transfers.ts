@@ -1,12 +1,12 @@
 /** Validate transfer endpoints and commit staged payloads for SSH and local connections. */
 import { randomUUID } from "node:crypto";
-import { link, lstat, mkdir, open, realpath, rename, stat } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import type { Config } from "../config";
 import { type RemoteResult, SshTransport } from "../ssh/transport";
 import { bounded, checkAbort, ToolError } from "../errors";
-import { hashPayload, READ_PAYLOAD, withStagingFile } from "./staging";
+import { hashPayload, payloadSize, READ_PAYLOAD, withStagingFile } from "./staging";
 
 /** Keep one wording for every transfer-root rejection. */
 function outsideTransferRoot(): Error {
@@ -37,7 +37,7 @@ async function ensureParent(config: Config, parent: string): Promise<void> {
 
 /** Resolve absolute local paths, enforcing a transfer-root boundary only when configured. */
 export async function transferPath(config: Config, filename: string, writing: boolean): Promise<string> {
-  if (!isAbsolute(filename)) throw new Error("localPath must be absolute");
+  if (!isAbsolute(filename)) throw new Error("local_path must be absolute");
   const normalized = resolve(filename);
   let canonical: string;
   if (writing) {
@@ -105,6 +105,26 @@ function hashingProgress(phase: TransferPhase, observe?: TransferObserver) {
   });
 }
 
+/** Stream a local file directly into staging while hashing in one pass under the transfer timeout. */
+async function stageLocalPayload(
+  ssh: SshTransport,
+  connectionId: string,
+  source: FileHandle,
+  destination: string,
+  signal: AbortSignal | undefined,
+  observe?: TransferObserver,
+): Promise<{ size: number; sha256: string }> {
+  const timeoutMs = ssh.config.transferTimeoutSeconds * 1000;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new ToolError("TRANSFER_TIMEOUT", "Local transfer exceeded its time limit")), timeoutMs);
+  const combined = AbortSignal.any([ssh.connectionSignal(connectionId), deadline.signal, ...(signal ? [signal] : [])]);
+  try {
+    return await hashPayload(source, ssh.config.maxTransferBytes, combined, destination, hashingProgress("transferring", observe));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Stage and verify one bounded binary upload on the selected connection. */
 export async function upload(ssh: SshTransport, connectionId: string, args: TransferOptions, cwd?: string,
   signal?: AbortSignal, observe?: TransferObserver): Promise<RemoteResult> {
@@ -112,15 +132,39 @@ export async function upload(ssh: SshTransport, connectionId: string, args: Tran
   const requestedSource = await transferPath(ssh.config, args.localPath, false);
   await ssh.prepareSftp(connectionId, signal);
   const filename = await transferPath(ssh.config, requestedSource, false);
+  const timeoutMs = ssh.config.transferTimeoutSeconds * 1000;
+  const requested = remotePath(args.remotePath, ssh.cwd(connectionId), cwd);
+
+  if (ssh.get(connectionId).link.execution === "local") {
+    const source = await open(filename, READ_PAYLOAD);
+    let temporary: string | undefined;
+    try {
+      await payloadSize(source, ssh.config.maxTransferBytes);
+      const remote = await uploadTarget(ssh, connectionId, args, requested, signal);
+      temporary = posix.join(posix.dirname(remote), `.neverssh-upload-${randomUUID()}`);
+      const { sha256 } = await stageLocalPayload(ssh, connectionId, source, temporary, signal, observe);
+      checkAbort(signal);
+      observe?.({ phase: "verifying_and_committing" });
+      const result = await ssh.run(connectionId, "commit_upload", {
+        path: remote, expectedPath: remote, temporary, overwrite: args.overwrite, sha256,
+        ...(args.expectedSha256 ? { expectedSha256: args.expectedSha256 } : {}),
+      }, undefined, signal, timeoutMs);
+      return { ...result, localPath: filename };
+    } catch (error) {
+      if (temporary && !(await removeRemoteStaging(ssh, connectionId, temporary))) throw new TransferCleanupError(error);
+      throw error;
+    } finally {
+      await source.close();
+    }
+  }
+
   return withStagingFile(join(tmpdir(), "neverssh-upload-"), async snapshot => {
     const handle = await open(filename, READ_PAYLOAD);
     const { sha256, size } = await hashPayload(handle, ssh.config.maxTransferBytes, signal, snapshot,
       hashingProgress("preparing", observe)).finally(() => handle.close());
-    const requested = remotePath(args.remotePath, ssh.cwd(connectionId), cwd);
     const remote = await uploadTarget(ssh, connectionId, args, requested, signal);
     const temporary = posix.join(posix.dirname(remote), `.neverssh-upload-${randomUUID()}`);
     try {
-      const timeoutMs = ssh.config.transferTimeoutSeconds * 1000;
       observe?.({
         phase: "transferring", totalBytes: size,
         sampleBytes: async (sampleSignal) => {
@@ -171,7 +215,7 @@ async function uploadTarget(ssh: SshTransport, connectionId: string, args: Trans
     if (!target.exists) throw new Error("Content conflict: expected file does not exist");
     if (target.sha256 !== args.expectedSha256) throw new Error("Content conflict: SHA-256 does not match");
   } else if (target.exists && !args.overwrite) {
-    throw new Error("File exists: set overwrite=true or provide expectedSha256");
+    throw new Error("File exists: set overwrite=true or provide expected_sha256");
   }
   return target.path;
 }
@@ -194,18 +238,25 @@ export async function download(ssh: SshTransport, connectionId: string, args: Tr
   if (info.size !== undefined && info.size > ssh.config.maxTransferBytes) throw new Error("Remote file exceeds maxTransferBytes");
   const remote = info.path;
   return withStagingFile(join(dirname(filename), ".neverssh-download-"), async temporary => {
-    observe?.({
-      phase: "transferring", totalBytes: info.size,
-      sampleBytes: async () => (await stat(temporary)).size,
-    });
-    await ssh.transfer(connectionId, { op: "get", source: remote, destination: temporary }, signal, ssh.config.transferTimeoutSeconds * 1000);
-    observe?.({ phase: "verifying" });
-    const handle = await open(temporary, READ_PAYLOAD);
-    let payload;
-    try {
-      payload = await hashPayload(handle, ssh.config.maxTransferBytes, signal, undefined, hashingProgress("verifying", observe));
-      await handle.chmod(0o600);
-    } finally { await handle.close(); }
+    let payload: { size: number; sha256: string };
+    if (ssh.get(connectionId).link.execution === "local") {
+      const source = await open(remote, READ_PAYLOAD);
+      try {
+        payload = await stageLocalPayload(ssh, connectionId, source, temporary, signal, observe);
+      } finally { await source.close(); }
+    } else {
+      observe?.({
+        phase: "transferring", totalBytes: info.size,
+        sampleBytes: async () => (await stat(temporary)).size,
+      });
+      await ssh.transfer(connectionId, { op: "get", source: remote, destination: temporary }, signal, ssh.config.transferTimeoutSeconds * 1000);
+      observe?.({ phase: "verifying" });
+      const handle = await open(temporary, READ_PAYLOAD);
+      try {
+        payload = await hashPayload(handle, ssh.config.maxTransferBytes, signal, undefined, hashingProgress("verifying", observe));
+        await handle.chmod(0o600);
+      } finally { await handle.close(); }
+    }
     // Revalidate the destination type and any configured root boundary before committing.
     await transferPath(ssh.config, filename, true);
     checkAbort(signal);

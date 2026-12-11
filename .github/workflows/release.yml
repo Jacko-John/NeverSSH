@@ -16,6 +16,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: astral-sh/setup-uv@v5
       - run: bun install --frozen-lockfile
       - run: bun run check
@@ -23,6 +26,7 @@ jobs:
       - run: bun test
       - run: bun run build
       - run: cp dist/index.js neverssh.js
+      - run: node neverssh.js --version && node neverssh.js --help >/dev/null
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}

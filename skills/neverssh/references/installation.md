@@ -1,19 +1,19 @@
 # Installing and configuring NeverSSH
 
-Read this when the `ssh_*` tools are missing, the server fails to start, or the user wants NeverSSH set up on a new machine.
+Read this when NeverSSH tools (`host`, `workspace_open`, `bash`, `read_file`, etc.) are missing, the server fails to start, or the user wants NeverSSH set up on a new machine.
 
 ## Prerequisites
 
-Local machine: macOS or Linux, Bun 1.3+, and an OpenSSH client with `ssh` and `sftp`. The release launcher also needs `curl`.
+Local machine: macOS or Linux, Node.js 22+ or Bun 1.3+, and an OpenSSH client with `ssh` and `sftp`. The release launcher also needs `curl`. (Building or running directly from a source checkout uses Bun.)
 
-Remote host: Linux, Python 3.8+, Bash, and a writable home directory. SFTP transfers also require the remote SFTP subsystem. If it is disabled, `ssh_upload` and `ssh_download` fail; there is no alternative transport.
+Remote host: Linux, Python 3.8+, Bash, and a writable home directory. SFTP transfers also require the remote SFTP subsystem. If it is disabled, `transfer` fails; there is no alternative transport.
 
 Authentication must already work non-interactively, and the host key must already be verified and recorded. NeverSSH runs SSH with `BatchMode=yes` and `StrictHostKeyChecking=yes`; it does not accept passwords or keys through tool arguments.
 
 Check the local side:
 
 ```sh
-bun --version
+node --version   # >= 22 (or: bun --version >= 1.3)
 ssh -V
 ssh -o BatchMode=yes <host> true
 ```
@@ -28,11 +28,13 @@ curl -fsSL https://github.com/Jacko-John/NeverSSH/releases/latest/download/never
 chmod +x ~/.local/bin/neverssh
 ```
 
-The launcher runs the cached `neverssh.js` from `${XDG_CACHE_HOME:-$HOME/.cache}/neverssh/<tag>/` with Bun, and refreshes that cache from the latest GitHub release in the background, so a new tag takes effect on the next start. Only the first start, with an empty cache, waits for the network; a failed refresh leaves the cache as it is.
+The launcher downloads the release asset `neverssh.js` into `${XDG_CACHE_HOME:-$HOME/.cache}/neverssh/<tag>/`. It caches v1.0.0 and later as `neverssh.mjs` and prefers Node.js 22+, with Bun 1.3+ as a fallback. A previously cached v1 `.js` bundle can be reused offline. Cached 0.x releases keep the name `neverssh.js` and run with Bun.
+
+A compatible cached release starts immediately and refreshes in the background for the next launch. On a Node-only machine, the launcher skips 0.x bundles and looks for a cached v1 or later. If the cache has no runnable bundle, startup checks GitHub's latest release and downloads it if compatible.
 
 ## Register the MCP server
 
-Set a two-hour tool-call timeout for NeverSSH. When the client exposes a separate idle timeout, allow two hours there too. This gives `ssh_task_output` with `wait_seconds: -1` time to return the final result of a long-running task.
+Set a two-hour tool-call timeout for NeverSSH. When the client exposes a separate idle timeout, allow two hours there too. This gives `task(action="output", wait_seconds=-1)` time to return the final result of a long-running task.
 
 ### Claude Code
 
@@ -44,7 +46,7 @@ claude mcp add-json neverssh \
   --scope user
 ```
 
-`--scope user` makes the server available in all projects. Use `--scope project` for a repository, or `--scope local` for the current project only. For a custom NeverSSH configuration, add `"args": ["--config", "/absolute/path/neverssh.config.json"]` to the same JSON object.
+`--scope user` makes the server available in all projects. Use `--scope project` for a repository, or `--scope local` for the current project only. By default NeverSSH reads `~/.neverssh/config.json` if present; to select a different file, add `"args": ["--config", "/absolute/path/config.json"]`.
 
 To keep long tool calls in the current interactive turn, start the client with automatic backgrounding disabled for that session. [Claude Code backgrounding settings](https://code.claude.com/docs/en/mcp#automatic-backgrounding-of-long-tool-calls)
 
@@ -69,7 +71,7 @@ tool_timeout_sec = 7200
   "mcpServers": {
     "neverssh": {
       "command": "/Users/you/.local/bin/neverssh",
-      "args": ["--config", "/absolute/path/neverssh.config.json"]
+      "args": ["--config", "/absolute/path/config.json"]
     }
   }
 }
@@ -77,7 +79,7 @@ tool_timeout_sec = 7200
 
 Omit `args` when using the default configuration. Use an absolute path in `command` because MCP clients spawn the executable directly. Set the client's tool-call and idle timeouts to two hours using its own settings and units.
 
-GUI clients do not inherit a terminal environment. Make sure the client can find `ssh`, `bun`, and the user's SSH agent through `SSH_AUTH_SOCK`. If Bun is not on the GUI `PATH`, use the source form below with an absolute Bun path.
+GUI clients do not inherit a terminal environment. Make sure the client can find `ssh`, `node` (>= 22) or `bun`, and the user's SSH agent through `SSH_AUTH_SOCK`. If neither runtime is on the GUI `PATH`, register an absolute path to `node` with a built `dist/index.js` or use the source form below with an absolute Bun path.
 
 ### From a source checkout
 
@@ -105,37 +107,44 @@ Add `--config` and the configuration file path to `args` when needed. For other 
 
 ## Verify the server
 
-1. In Claude Code, `claude mcp list` reports `neverssh` as connected. A call to `ssh_sessions({})` returns an empty list or the existing connections; either proves the server started.
-2. `ssh_discover({})` lists aliases from local SSH configuration that the access policy allows. An empty list is valid, and candidates do not prove reachability.
-3. `ssh_connect({host:"<alias>"})` returns an eight-character `connection_id`.
-4. A trivial `ssh_bash` command such as `printf 'ready\n'` returns `ready`.
+1. In Claude Code, `claude mcp list` reports `neverssh` as connected. Calling `host({})` returns the allowed hosts and connection status, proving the server started.
+2. Calling `bash({target:"<alias>", command:"printf 'ready\\n'"})` connects lazily and returns `ready`.
+3. For projects, `workspace_open({target:"<alias>", path:"/srv/app"})` connects lazily and returns `workspace_id`, Git summary, root `AGENTS.md`, and skills.
+4. For agents without local file or skill tools, add `"--standalone"` (and `"--no-destructive-hints"` if needed) to `args`.
 
 The first connection is slower: the worker source is installed under the remote `~/.neverssh/builds/<buildId>/`. Later connections reuse that build.
 
 ## Optional local configuration
 
-The server reads `./neverssh.config.json` by default. `--config <path>` or `NEVERSSH_CONFIG` selects another file; an explicitly selected file must exist.
+Most users need no configuration file. When present, NeverSSH automatically reads `~/.neverssh/config.json`; `--config <path>` or `NEVERSSH_CONFIG` selects another file (an explicitly selected file must exist).
 
 ```json
 {
-  "version": 1,
-  "access": { "deny": [] },
-  "localTransferRoots": [],
-  "compression": true,
-  "maxFileBytes": 4194304,
-  "maxTransferBytes": 68719476736,
-  "transferTimeoutSeconds": 3600,
-  "maxTaskOutputBytes": 67108864,
-  "maxArchiveBytes": 1073741824
+  "local": true,
+  "profile": true,
+  "destructiveHints": false,
+  "deny": ["prod-*"]
 }
 ```
 
-- `access.allow` and `access.deny`: each rule requires `host` and may include `user` and `port`. Fields within one rule must all match. `deny` wins. Omitting `allow` opens all targets; an empty array closes everything. `host` matching is case-insensitive and `user` matching is case-sensitive; both accept `*` and `?`. Rules match names, not DNS equivalence.
-- `localTransferRoots`: omitted or `[]` leaves local directories unrestricted. Uploads and downloads use each call's absolute `localPath` on the machine running MCP, independently of the remote workspace and `cwd`. A nonempty list restricts canonical local paths to those directories, including through symlinks. Each entry must be an existing directory; relative entries resolve from the configuration file's directory. File type, size, overwrite, atomic commit, and cancellation checks apply in both modes.
-- `compression` defaults to `true` and covers worker and SFTP traffic.
-- `maxFileBytes` controls MCP file-content operations (4 MiB by default, maximum 8 MiB). SFTP uses its own `maxTransferBytes` limit (64 GiB per file by default, in bytes); an existing `maxFileBytes` setting no longer limits transfers.
-- `transferTimeoutSeconds` defaults to 3600 seconds and applies separately to the SFTP data transfer and each remote upload verification request. Customize it for slow links; upload/download foreground waits are independent (120 seconds by default, maximum 600). Use task queries for longer transfers, with a client timeout sufficient for the chosen wait.
-- `maxTaskOutputBytes` defaults to 64 MiB and `maxArchiveBytes` to 1 GiB.
+### Core options
+
+- `local` (CLI `--local`, default `false`): exposes `"local"` as a standard host running under the current OS account (prefers system `python3` 3.8+, falls back to offline `uv`).
+- `profile` (CLI `--profile`, default `false`): loads personal rules (`~/.neverssh/AGENTS.md`) and personal skills (`~/.neverssh/skills`) once per session on the MCP host, readable across any target via `skill_read({skill_name})`. Set `true` for default paths, or pass `{ "rules": [...], "skills": [...] }` to customize paths (passing an object enables profile automatically; omit either key to keep its default, use `[]` to disable it, or set `"enabled": false` to pause without deleting paths). `--standalone` enables both `local` and `profile`.
+- `destructiveHints` (CLI `--no-destructive-hints`, default `true`): set `false` for clients that prompt on every destructive tool hint.
+- `allow` and `deny`: host access rules (`deny` wins; omitting `allow` opens all targets; `allow: []` closes everything). Each entry can be a host pattern string (`"prod-*"`, `"local"`) or an object `{ "host": "...", "user": "...", "port": 2222 }`. `host` matching is case-insensitive and `user` matching is case-sensitive; both accept `*` and `?`.
+
+### Advanced options
+
+All advanced fields are optional and default to safe limits. Size fields accept either integer bytes or readable strings (`"4MB"`, `"64GB"`, `"512KiB"`):
+
+- `sshConfig`: alternate OpenSSH config file (supports `~/` and config-relative paths).
+- `localTransferRoots` (default `[]`): omitted or `[]` allows any absolute `local_path` on the MCP host; a nonempty list restricts canonical local transfer paths (including through symlinks) to those existing directories.
+- `compression` (default `true`): enables OpenSSH `Compression=yes` for worker and SFTP traffic.
+- `maxFileBytes` (default `"4MB"`, max `"8MB"`): limit for `read_file`/`write_file`/`edit_file`.
+- `maxTransferBytes` (default `"64GB"`): per-file limit for `transfer`.
+- `transferTimeoutSeconds` (default `3600`, max `86400`): timeout per transfer/verification stage.
+- `maxTaskOutputBytes` (default `"64MB"`) and `maxArchiveBytes` (default `"1GB"`): per-task and per-account log archive budgets.
 
 Restart the MCP server or session after changing configuration.
 
@@ -153,15 +162,15 @@ Without a host, the command lists candidates. With a host, it opens a temporary 
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
 | `ENOENT ... '~/.local/bin/neverssh'` | Literal `~` in the MCP configuration | Use the absolute path |
-| `bun: command not found` at server start | GUI client `PATH` lacks Bun | Add Bun to the client environment, or use the source form with an absolute Bun path |
+| `requires Node.js >= 22 or Bun >= 1.3` at server start | GUI client `PATH` lacks Node 22+ and Bun | Add Node 22+ or Bun to the client environment, or register an absolute runtime path |
 | `SSH_AUTH_FAILED` | Non-interactive authentication fails, or the client has no agent | Test `ssh -o BatchMode=yes <host> true`; fix keys or agent; expose `SSH_AUTH_SOCK` to the client |
 | `SSH_HOST_KEY_ERROR` | Host key is missing or changed | Verify the host out of band and record the correct key locally; NeverSSH does not accept relaxed checking |
 | `SSH_UNAVAILABLE` | OpenSSH client is missing | Install `ssh` and `sftp`, and make them visible to the client |
-| `TARGET_DENIED` | Access rules | Adjust `access.allow` / `access.deny`, or connect to an allowed entry |
+| `TARGET_DENIED` | Host `allow` / `deny` rules | Adjust `allow` / `deny`, or connect to an allowed entry |
 | `RUNTIME_UNSUPPORTED` | Remote Python is older than 3.8 or missing | Install Python 3.8+ on the remote |
 | `BUILD_UNAVAILABLE` | Remote home is not writable, or the build cache cannot be installed | Check home permissions and `~/.neverssh/builds` |
 | `BUILD_MISMATCH` | Local and remote worker builds differ | Reconnect; if it persists, inspect the affected remote build cache |
 | `SFTP_UNAVAILABLE` | SFTP subsystem is disabled | Enable the subsystem, or proceed without transfers |
 | `SFTP_TIMEOUT` | Transfer exceeded its time limit | Check the link and adjust `transferTimeoutSeconds` and the client's tool timeout if needed |
-| `CONNECT_TIMEOUT` | Slow network or SSH setup | Raise `timeout_seconds` on `ssh_connect` (1-180) |
+| `CONNECT_TIMEOUT` | Slow network or SSH setup | Raise `timeout_seconds` on `host(action="connect")` (1-180) |
 | `CONNECTION_BUSY` | 64 connections are registered | Close unused connections |

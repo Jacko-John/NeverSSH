@@ -2,9 +2,16 @@
 
 NeverSSH 不安装远端服务。远端 Python 源码由本地包提供，首次连接写入内容寻址的构建缓存，后续连接复用。
 
-## 本地 agent 测试版
+## 1.0.0 破坏性重构
 
-本机个人技能使用 `ssh_connect` 返回的 `connection_id`，项目技能使用 `ssh_workspace_open` 返回的 `workspace_id`。工作区文件工具由服务端记录已展示的规则。适配旧客户端时，移除文件调用中的 `workspace_rules_ack` 参数，收到 `WORKSPACE_RULES_CHANGED` 后阅读规则并原样重试。
+v1.0.0 将全部 15 个 `ssh_*` 工具重构为 9 个中性命名的工具（`host`、`workspace_open`、`skill_read`、`bash`、`task`、`read_file`、`write_file`、`edit_file`、`transfer`），详情与设计动机见[架构设计](design.md)。主要变更：
+
+- **统一 `target` 与懒建连**：取消 7 个工具上互斥的 `connection_id` / `workspace_id` 双字段，统一改为单个 `target`（支持 `ws_...`、主机名自动懒建连、以及 `conn_...` 显式连接句柄）。连接意外断开时仍严格拒绝静默重连，必须通过 `host(action="connect")` 显式恢复。
+- **简化配置与解耦个人 Profile**：默认配置统一到 `~/.neverssh/config.json`（可选，零配置即用），顶层平铺提供 `local`、`profile`（`boolean | { enabled?, rules?, skills? }`，默认 `~/.neverssh/AGENTS.md` + `~/.neverssh/skills`）、`destructiveHints`、`allow` / `deny`（支持主机名字符串简写）及可读写字节上限（如 `"4MB"`、`"64GB"`），并对应 `--local` / `--profile` / `--standalone` / `--no-destructive-hints` 启动参数。个人规则与技能不再绑死在 `local` 连接上，改为按会话服务端去重交付，任意主机任务下均可通过 `skill_read({skill_name})` 读取。
+- **外围工具合并与 `snake_case` 统一**：连接管理合并为 `host`，任务管理合并为 `task`，上传下载合并为 `transfer`（参数统一为 `local_path` / `remote_path` / `expected_sha256`）。
+- **本机启动与传输优化**：`local` 主机优先直接使用本机 `python3`（3.8+），缺失或版本过旧时回退离线 `uv`；本地传输改为单次暂存拷贝与单次哈希校验。
+- **支持 Node.js 22+ 与 Bun 1.3+ 双运行时**：移除运行时中的 Bun 专有 API，构建产物 `dist/index.js`（发布包 `neverssh.js`）以 `--target=node` 打包；`bin/neverssh` 将 v1+ 缓存为 `neverssh.mjs` 并优先使用本机 Node.js >= 22（自动回退到 Bun），历史 `0.x` 缓存保持 `neverssh.js` 并继续走 Bun。
+- **保留全部 Claude Code 安全护栏**：Read-before-Edit、>256 KiB 拒读（新增文件大小与总行数提示）、`AGENTS.md` 门禁、非 UTF-8 保护、no-op 拒绝、原子提交与归档格式 1 均完整保留。旧版 `0.x` worker 的归档会话目录格式继续兼容。
 
 ## 0.10.0 客户端升级
 
@@ -70,7 +77,7 @@ skill 默认只从工作区根目录的 `.agents/skills`、`.claude/skills` 发�
 
 | 维度 | 当前值 | 兼容规则 |
 | --- | --- | --- |
-| MCP 服务版本 | `0.10.0` | `0.x` 阶段不兼容接口调整升 minor；`1.0` 起按 semver 升 major |
+| MCP 服务版本 | `1.0.0` | `1.0` 起按 semver 升 major |
 | worker 协议 | `4` | JSON 行支持条件读取、文本分片和按需命令预览。协议不匹配时返回 `PROTOCOL_INCOMPATIBLE` |
 | 构建 ID | 源码内容哈希 | 本地与远端必须完全一致；不匹配返回 `BUILD_MISMATCH` |
 | 最低 Python | `3.8` | 在加载任何源码前检查；过旧返回 `RUNTIME_UNSUPPORTED` |
@@ -123,6 +130,7 @@ skill 默认只从工作区根目录的 `.agents/skills`、`.claude/skills` 发�
 | 远端 HOME | 可写，用于 `~/.neverssh` | `BUILD_UNAVAILABLE` / `ARCHIVE_UNAVAILABLE` |
 | 文件系统 | 需要支持进程间 `flock`。已验证 Linux 本地文件系统和 NFSv4.1（`local_lock=none`）。其他 NFS/SMB 配置需单独验证 | `doctor` 报告 HOME 文件系统类型 |
 | SFTP | 上传/下载需要远端启用 SFTP 子系统 | `SFTP_UNAVAILABLE` |
+| 本地运行时 | Node.js 22+ 或 Bun 1.3+（源码开发与打包使用 Bun） | 启动器报错退出 |
 | 本地 OpenSSH | 需要 `ssh` 和 `sftp` 客户端 | `SSH_UNAVAILABLE` / `SFTP_UNAVAILABLE` |
 | 压缩 | OpenSSH `Compression=yes`，服务端可拒绝 | 自动降级，不影响正确性 |
 

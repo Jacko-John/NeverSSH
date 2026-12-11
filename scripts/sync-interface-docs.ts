@@ -23,85 +23,67 @@ type Schema = {
 };
 
 /** Describe caller-visible meaning here; types, defaults, and bounds come from the MCP schemas. */
-const taskScope = {
-  task_id: "ssh_bash、ssh_upload 或 ssh_download 返回的 task_ 加 8 位十六进制任务 ID。",
-};
-const transferWait = "前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。";
-const operationScope = {
-  connection_id: "远端连接 ID；与 workspace_id 必须且只能填写一个。",
-  workspace_id: "远端工作区 ID；与 connection_id 必须且只能填写一个。",
-};
+const targetDescription = "工作区 ID（ws_...）、主机名（如 dev-server 或 local）或连接句柄（conn_...）；传入未连接的主机名时自动懒建连。";
 const descriptions: Record<string, Record<string, string>> = {
-  "ssh_connect.input": {
-    host: "SSH 别名、主机名或 IP，例如 dev-server。账号单独填写在 user。",
-    user: "登录账号。省略时沿用本机 SSH 配置；传入时覆盖配置值。",
-    port: "SSH 端口。省略时沿用本机 SSH 配置；传入时覆盖配置值。",
-    timeout_seconds: "整个连接过程的超时，单位为秒，支持小数。包括配置解析、认证和远端准备。",
+  "host.input": {
+    action: "操作类型：list 列出允许的主机与连接状态；connect 显式建连或重连；close 关闭连接并取消活动任务。",
+    target: "connect 时填主机别名、主机名、IP 或 local；close 时填主机名或 conn_... 连接句柄。",
+    user: "SSH 登录账号覆盖值（仅 connect）。省略时沿用本机 SSH 配置。",
+    port: "SSH 端口覆盖值（仅 connect）。省略时沿用本机 SSH 配置。",
+    timeout_seconds: "建连超时秒数，支持小数，默认 60（仅 connect）。",
+    reread_profile: "为 true 时重新交付个人 AGENTS.md 和个人 skill 目录（仅 list，启用 profile 时有效）。",
   },
-  "ssh_close.input": {
-    connection_id: "要关闭的连接 ID。",
+  "workspace_open.input": {
+    target: "主机名（如 dev-server 或 local）或 conn_... 连接句柄；尚未连接时自动建连。",
+    path: "目标主机上已存在的项目目录；支持绝对路径、~/ 和相对目标 HOME 的路径。",
+    reread_rules: "为 true 时重新展示根目录 AGENTS.md（启用 profile 时同步刷新个人规则），并重置规则展示记录。",
+    skill_directories: "替换默认项目 skill 搜索目录，从工作区根目录解析一次；默认 .agents/skills 和 .claude/skills。支持绝对路径和 ~/，空数组关闭发现。",
   },
-  "ssh_bash.input": {
-    ...operationScope,
-    command: "交给远端 Bash 执行的命令。不允许 NUL；环境变量可直接写在命令中。",
-    cwd: "本次命令的远端工作目录。工作区模式默认项目根目录，相对路径基于根目录；连接模式默认远端 HOME。",
-    run_in_background: "启动确认后立即返回；为 true 时不使用 wait_seconds。",
-    wait_seconds: "前台最多等待多少秒，支持小数。到期只交还控制权，原任务继续运行。0 表示启动后立即返回。",
-  },
-  "ssh_task_output.input": {
-    ...taskScope,
-    wait_seconds: "设为 -1 等到任务结束。计时等待取 0～300 秒，支持小数，0 表示立即查询。Bash 预览最多另等 5 秒，传输进度采样最多另等 1 秒。",
-  },
-  "ssh_task_stop.input": taskScope,
-  "ssh_task_list.input": {
-    connection_id: "只列出该连接的任务；省略时列出全部连接。",
-  },
-  "ssh_workspace_open.input": {
-    connection_id: "打开项目所用的远端连接 ID。",
-    path: "已存在的远端项目目录；支持绝对路径、~/ 和相对于远端 HOME 的路径。",
-    reread_rules: "设为 true 重新展示根目录的 AGENTS.md，并重置服务记录的规则展示历史。下次访问子目录时再展示该目录的规则。",
-    skill_directories: "替换默认远端 skill 搜索目录，统一从工作区根目录解析一次；默认 .agents/skills 和 .claude/skills，不支持随目标路径发现子目录 skill。绝对路径和 ~/ 指向远端共享目录；空数组关闭发现。",
-  },
-  "ssh_skill_read.input": {
-    connection_id: "读取本机个人 skill 时，填 ssh_connect 返回的本机连接 ID。与 workspace_id 选择一个。",
-    workspace_id: "读取项目 skill 时，填显式打开项目得到的工作区 ID。与 connection_id 选择一个。",
-    skill_name: "连接或工作区列出的 skill 名称，例如 testing 或 shared@testing；原样使用目录中的名称。",
+  "skill_read.input": {
+    target: "读取项目 skill 时填 workspace_open 返回的 ws_... 工作区 ID；启用 profile 时省略该字段读取个人 skill。",
+    skill_name: "工作区或个人目录列出的 skill 名称，原样复制。",
     resource: "相对于所选 skill 目录的 UTF-8 文本资源路径；默认读取 SKILL.md，不执行脚本。",
   },
-  "ssh_read_file.input": {
-    ...operationScope,
-    file_path: "远端文件路径；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
-    offset: "文本起始行号，省略时从第 1 行开始。",
+  "bash.input": {
+    target: targetDescription,
+    command: "交给目标主机 Bash 执行的命令。不允许 NUL；环境变量可直接写在命令中。",
+    cwd: "本次命令的工作目录。工作区模式默认项目根目录，相对路径基于根目录；主机模式默认目标 HOME。",
+    run_in_background: "启动确认后立即返回任务 ID；为 true 时不等待前台结束。",
+    wait_seconds: "前台最多等待多少秒，支持小数。到期只交还控制权，原任务继续运行。0 表示启动后立即返回。",
+  },
+  "task.input": {
+    action: "操作类型：output 查询/等待任务；stop 停止命令或取消传输；list 列出未读或活动任务。",
+    task_id: "bash 或 transfer 返回的 task_ 加 8 位十六进制任务 ID（output 和 stop 必填）。",
+    target: "仅列出该主机、连接或工作区的任务（仅 list，省略时列出全部）。",
+    wait_seconds: "仅 output：设为 -1 等到任务结束，0 立即查询，默认 30 秒，支持小数。",
+  },
+  "read_file.input": {
+    target: targetDescription,
+    file_path: "目标文件路径；工作区模式相对项目根目录解析，主机模式相对目标 HOME 解析。",
+    offset: "文本起始行号（从 1 开始），省略时从第 1 行开始。",
     limit: "最多读取的文本行数，省略时为 2000 行。",
   },
-  "ssh_write_file.input": {
-    ...operationScope,
-    file_path: "目标远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
-    content: "完整文件内容；字符数上限随 maxFileBytes 配置，远端另按 UTF-8 字节数校验。",
+  "write_file.input": {
+    target: targetDescription,
+    file_path: "目标文件路径；工作区模式相对项目根目录解析，主机模式相对目标 HOME 解析。",
+    content: "完整 UTF-8 文件内容；字符数上限随 maxFileBytes 配置，目标端另按 UTF-8 字节数校验。",
   },
-  "ssh_edit_file.input": {
-    ...operationScope,
-    file_path: "要编辑的远端文件；工作区模式相对项目根目录解析，连接模式相对远端 HOME 解析。",
+  "edit_file.input": {
+    target: targetDescription,
+    file_path: "要编辑的目标文件；工作区模式相对项目根目录解析，主机模式相对目标 HOME 解析。",
     old_string: "要替换的原文；不能为空，且不能含 NUL。字符数上限随 maxFileBytes 配置。",
-    new_string: "替换后的文本；字符数上限随 maxFileBytes 配置，结果另受远端文件字节上限约束。",
+    new_string: "替换后的文本；字符数上限随 maxFileBytes 配置，结果另受目标文件字节上限约束。",
     replace_all: "为 true 时替换所有匹配；否则必须恰好匹配一次。",
   },
-  "ssh_upload.input": {
-    ...operationScope,
-    cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
-    wait_seconds: transferWait,
-    localPath: "本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。",
-    remotePath: "目标远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。",
-    overwrite: "显式允许覆盖已存在的远端文件。",
-    expectedSha256: "期望的远端文件 SHA-256，小写十六进制；用于冲突检查。",
-  },
-  "ssh_download.input": {
-    ...operationScope,
-    cwd: "远端工作目录；默认使用工作区根目录或连接的远端 HOME。",
-    wait_seconds: transferWait,
-    remotePath: "要下载的远端路径；支持绝对路径、~/ 和相对于 cwd 的路径。",
-    localPath: "本地文件的绝对路径；localTransferRoots 非空时，必须位于其中一个目录内。",
-    overwrite: "显式允许覆盖已存在的本地文件。",
+  "transfer.input": {
+    target: targetDescription,
+    direction: "传输方向：upload 从 MCP 宿主机 local_path 上传到 target 的 remote_path；download 反向下载。",
+    local_path: "MCP 宿主机上的绝对文件路径；localTransferRoots 非空时必须位于其中一个目录内。",
+    remote_path: "目标主机路径；支持绝对路径、~/ 和相对 cwd 的路径。",
+    cwd: "目标主机工作目录；默认使用工作区根目录或目标 HOME，不影响 local_path。",
+    overwrite: "显式允许覆盖已存在的目标文件。",
+    expected_sha256: "期望的目标文件 SHA-256（小写十六进制，仅 upload 用于冲突检查）。",
+    wait_seconds: "前台最多等待多少秒，支持小数。到期只返回任务 ID，传输继续。0 表示立即返回任务 ID。",
   },
 };
 

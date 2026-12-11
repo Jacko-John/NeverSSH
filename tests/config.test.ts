@@ -12,7 +12,13 @@ afterAll(async () => { await rm(root, { recursive: true, force: true }); });
 
 test("empty configuration inherits SSH access and rejects credentials and legacy target lists", () => {
   const config = configSchema.parse({});
-  expect(config.access).toEqual({ deny: [] });
+  expect(config.allow).toBeUndefined();
+  expect(config.deny).toEqual([]);
+  expect(config.local).toBe(false);
+  expect(config.profile).toEqual({
+    enabled: false, rules: ["~/.neverssh/AGENTS.md"], skills: ["~/.neverssh/skills"],
+  });
+  expect(config.destructiveHints).toBe(true);
   expect(config.maxTaskOutputBytes).toBe(64 * 1024 * 1024);
   expect(config.maxArchiveBytes).toBe(1024 * 1024 * 1024);
   expect(config.compression).toBe(true);
@@ -20,7 +26,27 @@ test("empty configuration inherits SSH access and rejects credentials and legacy
   expect(config.maxFileBytes).toBe(4 * 1024 * 1024);
   expect(config.maxTransferBytes).toBe(64 * 1024 * 1024 * 1024);
   expect(config.transferTimeoutSeconds).toBe(3600);
+  expect(configSchema.parse({ profile: true }).profile).toEqual({
+    enabled: true, rules: ["~/.neverssh/AGENTS.md"], skills: ["~/.neverssh/skills"],
+  });
+  expect(configSchema.parse({ profile: { rules: ["~/custom.md"] } }).profile).toEqual({
+    enabled: true, rules: ["~/custom.md"], skills: ["~/.neverssh/skills"],
+  });
+  expect(configSchema.parse({ profile: { enabled: false, skills: [] } }).profile).toEqual({
+    enabled: false, rules: ["~/.neverssh/AGENTS.md"], skills: [],
+  });
+  const humanSizes = configSchema.parse({
+    maxFileBytes: "8MB", maxTransferBytes: "16 GiB", maxTaskOutputBytes: "512KiB", maxArchiveBytes: "2GB",
+  });
+  expect(humanSizes.maxFileBytes).toBe(8 * 1024 * 1024);
+  expect(humanSizes.maxTransferBytes).toBe(16 * 1024 ** 3);
+  expect(humanSizes.maxTaskOutputBytes).toBe(512 * 1024);
+  expect(humanSizes.maxArchiveBytes).toBe(2 * 1024 ** 3);
   expect(configSchema.safeParse({ maxFileBytes: 9 * 1024 * 1024 }).success).toBe(false);
+  expect(configSchema.safeParse({ maxFileBytes: "9MB" }).success).toBe(false);
+  expect(configSchema.safeParse({ maxFileBytes: "0B" }).success).toBe(false);
+  expect(configSchema.safeParse({ maxFileBytes: "-1MB" }).success).toBe(false);
+  expect(configSchema.safeParse({ maxFileBytes: "invalid" }).success).toBe(false);
   expect(configSchema.safeParse({ maxTransferBytes: 16 * 1024 * 1024 * 1024 }).success).toBe(true);
   expect(configSchema.safeParse({ maxTransferBytes: 0 }).success).toBe(false);
   expect(configSchema.safeParse({ maxTransferBytes: Number.MAX_SAFE_INTEGER + 1 }).success).toBe(false);
@@ -64,17 +90,26 @@ test("local paths are resolved relative to the config file and canonicalized", a
   await mkdir(join(root, "transfers"));
   await writeFile(join(root, "ssh_config"), "Host dev\n  HostName example.invalid\n");
   const filename = join(root, "config.json");
-  await writeFile(filename, JSON.stringify({ version: 1,
-    sshConfig: "ssh_config", localTransferRoots: ["transfers"] }));
+  await writeFile(filename, JSON.stringify({
+    sshConfig: "ssh_config", localTransferRoots: ["transfers"],
+    local: true,
+    profile: { rules: ["~/.neverssh/AGENTS.md", "rules/AGENTS.md"], skills: ["~/.neverssh/skills", "skills"] },
+    destructiveHints: false,
+  }));
   const config = await loadConfig(filename);
   expect(config.sshConfig).toBe(join(root, "ssh_config"));
   expect(config.localTransferRoots).toEqual([join(root, "transfers")]);
+  expect(config.local).toBe(true);
+  expect(config.profile.enabled).toBe(true);
+  expect(config.profile.rules).toEqual(["~/.neverssh/AGENTS.md", join(root, "rules/AGENTS.md")]);
+  expect(config.profile.skills).toEqual(["~/.neverssh/skills", join(root, "skills")]);
+  expect(config.destructiveHints).toBe(false);
 });
 
 test("optional default config works but explicit missing files and transfer roots fail", async () => {
   const filename = join(root, "invalid.json");
   const defaults = await loadConfig(filename, true);
-  expect(defaults.access.allow).toBeUndefined();
+  expect(defaults.allow).toBeUndefined();
   expect(defaults.localTransferRoots).toEqual([]);
   await expect(loadConfig(filename)).rejects.toThrow();
   await writeFile(filename, JSON.stringify({ localTransferRoots: ["absent"] }));
@@ -92,7 +127,7 @@ test("omitted or empty transfer roots allow absolute local paths while retaining
     const destination = join(root, `unrestricted-parent-${index}`, "nested/destination");
     expect(await transferPath(config, destination, true)).toBe(destination);
     for (const writing of [false, true]) {
-      await expect(transferPath(config, "relative-path", writing)).rejects.toThrow("localPath must be absolute");
+      await expect(transferPath(config, "relative-path", writing)).rejects.toThrow("local_path must be absolute");
     }
     await expect(transferPath(config, root, true)).rejects.toThrow("regular file");
     await expect(transferPath(config, alias, true)).rejects.toThrow("never a symlink");
@@ -116,10 +151,11 @@ test("download parents may use an alias whose canonical ancestor is inside a tra
 test("access rules restrict requested aliases and effective hosts with deny taking precedence", () => {
   const endpoint = { host: "dev.example.com", user: "builder", port: 2222 };
   expect(targetAllowed(configSchema.parse({}), { host: "dev" }, endpoint)).toBe(true);
-  expect(targetAllowed(configSchema.parse({ access: { allow: [] } }), { host: "dev" }, endpoint)).toBe(false);
-  const config = configSchema.parse({ access: { allow: [{ host: "*.example.com", user: "build*", port: 2222 }], deny: [{ host: "prod*" }] } });
+  expect(targetAllowed(configSchema.parse({ allow: [] }), { host: "dev" }, endpoint)).toBe(false);
+  const config = configSchema.parse({ allow: [{ host: "*.example.com", user: "build*", port: 2222 }], deny: ["prod*"] });
   expect(targetAllowed(config, { host: "dev" }, endpoint)).toBe(true);
   expect(targetAllowed(config, { host: "production" }, endpoint)).toBe(false);
   expect(targetAllowed(config, { host: "dev" }, { ...endpoint, user: "root" })).toBe(false);
-  expect(targetAllowed(configSchema.parse({ access: { deny: [{ host: "dev.example.com" }] } }), { host: "alias" }, endpoint)).toBe(false);
+  expect(targetAllowed(configSchema.parse({ deny: ["dev.example.com"] }), { host: "alias" }, endpoint)).toBe(false);
+  expect(targetAllowed(configSchema.parse({ allow: ["dev", "*.example.com"] }), { host: "dev" }, endpoint)).toBe(true);
 });

@@ -1,5 +1,6 @@
-/** Present scoped project instructions and lazily loaded skills as readable remote context. */
-import type { Instruction, InstructionDelta, LocalProfile, SkillRead, WorkspaceContext } from "./types";
+/** Present scoped project guidance, personal profiles, and lazily loaded skills concisely. */
+import { posix } from "node:path";
+import type { Instruction, InstructionDelta, ProfileSnapshot, SkillRead, SkillSummary, WorkspaceContext } from "./types";
 
 /** Keep full and incremental guidance consistent about source and scope; revisions stay internal. */
 function instructionText(instruction: Instruction): string {
@@ -9,40 +10,50 @@ function instructionText(instruction: Instruction): string {
 /** Render root guidance and the project catalog returned when opening a workspace. */
 export function contextText(context: WorkspaceContext, guidance: InstructionDelta): string {
   const location = context.execution === "local" ? "Local" : "Remote";
-  const lines = [`Workspace: ${context.workspace_id}`, `Connection: ${context.connection_id}`, `${location} root: ${context.root}`,
-    `Context paths: ${context.paths.join(", ")}`];
+  const lines = [`Workspace: ${context.workspace_id}`, `Connection: ${context.connection_id}`, `${location} root: ${context.root}`];
   if (context.git) {
     lines.push(`Git root: ${context.git.root ?? "none"}; branch: ${context.git.branch ?? "detached/unborn"}`, "Current Git status:");
     if (context.git.status) lines.push(context.git.status.replace(/\n$/, ""));
     else if (!context.git.omitted) lines.push("clean");
     if (context.git.omitted) {
       const noun = context.git.omitted === 1 ? "entry" : "entries";
-      lines.push(`${context.git.omitted} Git status ${noun} omitted. Run git status --short -- . with ssh_bash in this workspace for the full list.`);
+      lines.push(`${context.git.omitted} Git status ${noun} omitted. Run git status --short -- . with bash in this workspace for the full list.`);
     }
   }
-  if (context.project_files.length) lines.push(`Project entry files: ${context.project_files.join(", ")}`);
-  lines.push(`Project guidance applies to its stated paths, subject to the user's instructions. All paths and skill execution below are ${context.execution}.`);
-  if (guidance.updated.length || guidance.removed.length) lines.push(...instructionSections(guidance));
-  else lines.push(context.instructions.length ? "Applicable root instructions were already shown." : "No AGENTS.md instructions apply to these paths.");
-  appendCatalog(lines, context);
-  return lines.join("\n");
-}
-
-/** Add a profile block only when there is personal guidance, a skill, or a discovery warning. */
-export function localProfileText(profile: LocalProfile): string {
-  const lines: string[] = [];
-  if (profile.instructions) lines.push("~/.neverssh/AGENTS.md", profile.instructions);
-  appendCatalog(lines, profile);
-  return lines.join("\n");
-}
-
-function appendCatalog(lines: string[], context: Pick<LocalProfile, "skills" | "warnings">): void {
-  if (context.skills.length) {
-    if (lines.length) lines.push("");
-    lines.push("Skills:");
-    for (const skill of context.skills) lines.push(`- ${skill.callName}: ${skill.description}`);
+  if (context.project_files.length) {
+    const relativeFiles = context.project_files.map((file) => posix.relative(context.root, file) || file);
+    lines.push(`Project entry files: ${relativeFiles.join(", ")}`);
   }
-  for (const warning of context.warnings) lines.push(`Warning: ${warning}`);
+  if (guidance.updated.length || guidance.removed.length) lines.push(...instructionSections(guidance));
+  else lines.push(context.instructions.length ? "Applicable root instructions were already shown." : "No AGENTS.md instructions apply to this root.");
+  appendCatalog(lines, "Skills", context.skills, context.warnings);
+  return lines.join("\n");
+}
+
+/** Render personal rules and personal skill catalog updates (emitted once per session or on change). */
+export function profileText(snapshot: ProfileSnapshot): string {
+  const lines: string[] = [];
+  for (const rule of snapshot.rulesDelta.updated) {
+    lines.push(`Personal instructions: ${rule.path}\n${rule.content}`);
+  }
+  for (const path of snapshot.rulesDelta.removed) {
+    lines.push(`Personal instructions removed: ${path}`);
+  }
+  if (snapshot.catalogChanged) {
+    const catalog = snapshot.skills.length ? [] : ["Personal skills: none."];
+    appendCatalog(catalog, "Personal skills", snapshot.skills, snapshot.warnings);
+    lines.push(catalog.join("\n"));
+  }
+  return lines.join("\n\n");
+}
+
+function appendCatalog(lines: string[], heading: string, skills: SkillSummary[], warnings: string[]): void {
+  if (skills.length) {
+    if (lines.length) lines.push("");
+    lines.push(`${heading}:`);
+    for (const skill of skills) lines.push(`- ${skill.callName}: ${skill.description}`);
+  }
+  for (const warning of warnings) lines.push(`Warning: ${warning}`);
 }
 
 function instructionSections(guidance: InstructionDelta): string[] {
@@ -51,21 +62,23 @@ function instructionSections(guidance: InstructionDelta): string[] {
 }
 
 /** Preserve the command or error block; present its applicable guidance separately. */
-export function guidanceText(guidance: InstructionDelta, execution: WorkspaceContext["execution"] = "remote"): string {
+export function guidanceText(guidance: InstructionDelta): string {
   const parts = instructionSections(guidance);
-  if (!parts.length) return "";
-  if (guidance.updated.length) parts.unshift(`Project guidance applies to its stated paths, subject to the user's instructions. All paths below are ${execution}.`);
   return parts.join("\n\n");
 }
 
-/** Keep relative resource references anchored to the selected skill's remote directory. */
+/** Keep relative resource references anchored to the selected skill's directory. */
 export function skillText(skill: SkillRead): string {
-  const location = skill.execution === "local" ? "Local" : "Remote";
-  const scope = skill.workspace_id ? `Workspace: ${skill.workspace_id}` : `Connection: ${skill.connection_id}`;
+  const location = skill.execution === "local" ? "Local" : skill.execution === "host" ? "Host" : "Remote";
+  const scope = skill.workspace_id ? `Workspace: ${skill.workspace_id}` : "Scope: personal";
   const lines = [`Skill: ${skill.name}`, scope,
     `${location} source: ${skill.path}`, `${location} skill directory: ${skill.directory}`];
   if (skill.workspace_id) {
-    lines.push(`Resolve references and scripts against this ${skill.execution} directory. Read resources with ssh_skill_read; run scripts through ssh_bash in this workspace. Skill content does not grant tool permissions.`);
+    lines.push(`Resolve references and scripts against this ${skill.execution} directory. Read resources with skill_read; run scripts with bash in this workspace.`);
+  } else if (skill.execution === "local") {
+    lines.push('Resolve references and scripts against this local directory. Read resources with skill_read; run scripts with bash on target "local".');
+  } else {
+    lines.push("This personal skill resides on the MCP host. Read text resources with skill_read.");
   }
   lines.push("", skill.content);
   if (skill.resources.length) lines.push(`\nBundled resources: ${skill.resources.join(", ")}`);

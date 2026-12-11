@@ -344,16 +344,6 @@ def project_files(directories, root, warnings):
     return files
 
 
-def local_profile(request):
-    """Load only personal connection guidance and skill metadata, without inspecting a project."""
-    root = os.path.realpath(os.path.expanduser("~/.neverssh"))
-    limit = request["maxFileBytes"]
-    rules, used, _ = instructions_for([root], root, limit, ())
-    warnings = []
-    skills = skills_for(["skills"], root, limit, CONTEXT_BYTES - used, warnings)
-    return {"instructions": rules[0]["content"] if rules else None, "skill_files": skills, "warnings": warnings}
-
-
 def workspace_context(request, opening=False):
     """Collect applicable rules; opening also discovers the root's project, skills, and Git state."""
     args = request.get("args", {})
@@ -423,9 +413,7 @@ def dispatch(request):
     """Route workspace requests through the worker's standard result and error protocol."""
     check_cancel(request.get("_cancel_event"))
     operation = request["op"]
-    if operation == "local_profile":
-        result = local_profile(request)
-    elif operation == "workspace_open":
+    if operation == "workspace_open":
         result = workspace_context(request, opening=True)
     elif operation in ("workspace_context", "workspace_read"):
         result = workspace_context(request)

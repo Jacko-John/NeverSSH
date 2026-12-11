@@ -100,11 +100,11 @@ def read_notebook(data, max_file_bytes):
             if block["type"] == "text":
                 text_size += len(block["text"].encode("utf-8"))
                 if text_size > TEXT_READ_BYTES:
-                    raise ValueError("Notebook text exceeds 256 KiB. Use ssh_bash with jq to inspect selected cells.")
+                    raise ValueError("Notebook text exceeds 256 KiB. Use bash with jq to inspect selected cells.")
             remaining -= len(json.dumps(block, ensure_ascii=False).encode("utf-8")) + 2
             if remaining < 0:
                 raise ValueError("Notebook exceeds the document response budget. Reduce its image outputs "
-                                 "or use ssh_bash with jq to inspect selected cells.")
+                                 "or use bash with jq to inspect selected cells.")
             blocks.append(block)
     except (TypeError, KeyError) as error:
         raise ValueError("Invalid Jupyter notebook cell or output: " + str(error)) from None

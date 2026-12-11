@@ -1,6 +1,6 @@
 /** Verify local SSH inventory parsing without connections, credentials, or network scanning. */
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { configSchema } from "../src/config";
 import { configuredHosts, Discovery } from "../src/ssh/discovery";
@@ -28,4 +28,28 @@ test("returns all candidates in one call and reads current configuration on each
 
   await writeFile(config, "");
   expect(await discovery.discover()).toEqual({ servers: [] });
+});
+
+test("expands literal, character-class, recursive, dotfile, and symlinked Include targets while skipping missing ones", async () => {
+  const tree = join(root, "glob-tree");
+  await mkdir(join(tree, "nested", "sub"), { recursive: true });
+  await writeFile(join(tree, "exact.conf"), "Host exact-host\n");
+  await writeFile(join(tree, "host-1.conf"), "Host class-one\n");
+  await writeFile(join(tree, "host-a.conf"), "Host class-alpha\n");
+  await writeFile(join(tree, ".hidden.conf"), "Host dot-host\n");
+  await writeFile(join(tree, "nested", "sub", "deep.conf"), "Host deep-host\n");
+  await writeFile(join(tree, "real.conf"), "Host link-host\n");
+  await symlink(join(tree, "real.conf"), join(tree, "linked.conf"));
+  const config = join(tree, "ssh_config");
+  await writeFile(config, [
+    `Include "${join(tree, "exact.conf")}"`,
+    `Include "${join(tree, "host-[0-9].conf")}"`,
+    `Include "${join(tree, ".*.conf")}"`,
+    `Include "${join(tree, "nested", "**", "*.conf")}"`,
+    `Include "${join(tree, "linked.conf")}"`,
+    `Include "${join(tree, "does-not-exist", "*.conf")}"`,
+  ].join("\n") + "\n");
+  expect(await configuredHosts(configSchema.parse({ sshConfig: config }))).toEqual([
+    "class-one", "deep-host", "dot-host", "exact-host", "link-host",
+  ]);
 });

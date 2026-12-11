@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Config, Endpoint, SshTarget } from "../config";
 import { bounded, ToolError } from "../errors";
-import { LOCAL_HOST, resolveLocalTarget } from "./local";
+import { isLocalHost, resolveLocalTarget } from "./local";
 
 export type ResolvedSshTarget = {
   kind: "ssh";
@@ -61,7 +61,7 @@ export function sshFailure(message: string): ToolError {
 
 /** Resolve the opted-in local target directly and let OpenSSH evaluate its own destinations. */
 export async function resolveTarget(config: Config, target: SshTarget, signal?: AbortSignal, enableLocal = false): Promise<ResolvedTarget> {
-  if (enableLocal && target.host === LOCAL_HOST) return resolveLocalTarget(target);
+  if (isLocalHost(target.host, enableLocal)) return resolveLocalTarget(target);
   const child = spawn("ssh", ["-G", ...sshOptions(config, target, "none", true), target.host], {
     stdio: ["ignore", "pipe", "pipe"], env: sshEnvironment(),
   });

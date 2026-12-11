@@ -1,31 +1,34 @@
-/** Concise model-facing text for connection, file, and transfer results. */
+/** Concise model-facing text for host, file, and transfer results. */
 import type { RemoteResult } from "../ssh/request-channel";
+import type { ConnectResult, HostEntry } from "../ssh/transport";
 import type { TransferTaskResult } from "../files/transfer-tasks";
 import { size } from "../tasks/text";
 
-type Item = Record<string, unknown>;
 const text = (value: unknown): string => typeof value === "string" ? value : "";
 const count = (value: unknown): number => typeof value === "number" ? value : 0;
-const items = (value: unknown): Item[] =>
-  Array.isArray(value) ? value.filter((item): item is Item => typeof item === "object" && item !== null) : [];
 
-export function discoverText(value: RemoteResult): string {
-  const servers = items(value.servers);
-  return servers.length ? servers.map((server) => text(server.host)).join("\n") : "No SSH candidates found.";
+function endpointText(user: string, host: string, port: number | null): string {
+  return port === null ? `${user}@${host} (local)` : `${user}@${host}:${port}`;
 }
 
-export function connectText(value: RemoteResult): string {
-  return `Connection: ${text(value.connection_id)}`;
-}
-
-export function sessionsText(value: RemoteResult): string {
-  const sessions = items(value.sessions);
-  if (!sessions.length) return "No active connections.";
-  return sessions.map((session) => {
-    const address = `${text(session.user)}@${text(session.host)}`;
-    const destination = session.port === null ? `${address} (local process)` : `${address}:${count(session.port)}`;
-    return `${text(session.connection_id)}  ${destination}`;
+export function hostListText(entries: HostEntry[]): string {
+  if (!entries.length) return "No hosts available.";
+  return entries.map((entry) => {
+    if (entry.kind === "host") {
+      if (entry.status === "available") return entry.host;
+      if (entry.status === "lost") return `${entry.host}  lost  (reconnect with host action=connect)`;
+      return `${entry.host}  connected  ${entry.connection_id}  ${endpointText(entry.user, entry.host, entry.port)}`;
+    }
+    const endpoint = endpointText(entry.user, entry.host, entry.port);
+    return `${entry.connection_id}  ${entry.status}  ${endpoint}`;
   }).join("\n");
+}
+
+export function connectText(value: ConnectResult): string {
+  const endpoint = endpointText(value.user, value.host, value.port);
+  return value.direct_host
+    ? `Connected: ${value.host} (${value.connection_id}, ${endpoint})`
+    : `Connected: ${value.connection_id} (${endpoint})`;
 }
 
 export function closeText(value: RemoteResult, execution: "local" | "remote" = "remote"): string {
@@ -94,6 +97,6 @@ export function transferTaskText(task: TransferTaskResult, initialWait?: number)
   if (result) lines.push("", result);
   if (task.error) lines.push("", task.error);
   if (task.status === "unknown") lines.push("Commit result is unconfirmed. Inspect the destination before retrying.");
-  if (!task.finished) lines.push("Use ssh_task_output with this task_id to query or wait for completion.");
+  if (!task.finished) lines.push('Use task(action="output") with this task_id to query or wait for completion.');
   return { text: lines.join("\n"), isError: initial && task.finished && task.status !== "completed" };
 }

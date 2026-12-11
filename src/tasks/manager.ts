@@ -59,6 +59,7 @@ export function hasCompleteResult(result: TaskResult): boolean {
 type Task = {
   id: string;
   connectionId: string;
+  workspaceId?: string | undefined;
   channel?: RemoteChannel;
   outputFile: string;
   outputBytes: number;
@@ -79,6 +80,8 @@ type Task = {
   connectionClosing?: boolean;
   changed: EventEmitter;
 };
+
+type CommandContext = { viewObservation?: number; workspaceId?: string | undefined };
 
 /** Task handles belong to one MCP process, including retained status after connection closure. */
 export class TaskManager {
@@ -107,7 +110,7 @@ export class TaskManager {
   }
 
   /** Admit a command only after reserving local capacity, then confirm the remote child exists. */
-  async start(connectionId: string, command: string, cwd?: string, signal?: AbortSignal, viewObservation = 0, attempt = 0): Promise<string> {
+  async start(connectionId: string, command: string, cwd?: string, signal?: AbortSignal, context: CommandContext = {}, attempt = 0): Promise<string> {
     checkAbort(signal);
     if (this.closed) throw new ToolError("CONNECTION_LOST", "Task manager is closed");
     let active = 0;
@@ -122,7 +125,8 @@ export class TaskManager {
     const view = viewedFile(command, this.ssh.cwd(connectionId));
     const task: Task = {
       id: `task_${this.ids.next()}`, connectionId, outputFile: "", outputBytes: 0, outputComplete: true,
-      preview: new TaskPreview(), onDemand: false, readBytes: 0, viewObservation, started: false, exitCode: null,
+      preview: new TaskPreview(), onDemand: false, readBytes: 0, viewObservation: context.viewObservation ?? 0,
+      workspaceId: context.workspaceId, started: false, exitCode: null,
       stopRequested: false, changed: new EventEmitter(), view,
     };
     this.tasks.set(task.id, task);
@@ -136,7 +140,7 @@ export class TaskManager {
       this.tasks.delete(task.id);
       // Archive collisions are reported before Bash starts, so only this case permits an automatic retry.
       if (error instanceof ToolError && error.code === "TASK_ID_EXISTS" && attempt < 8) {
-        return this.start(connectionId, command, cwd, signal, viewObservation, attempt + 1);
+        return this.start(connectionId, command, cwd, signal, context, attempt + 1);
       }
       throw error;
     }
@@ -271,11 +275,13 @@ export class TaskManager {
   }
 
   /** List tasks with unread output, active first. */
-  list(connectionId?: string): TaskSummary[] {
+  list(connectionId?: string, workspaceId?: string): TaskSummary[] {
     this.prune();
     const tasks: Task[] = [];
     for (const task of this.tasks.values()) {
-      if (task.outputBytes > task.readBytes && (connectionId === undefined || task.connectionId === connectionId)) tasks.push(task);
+      if (connectionId !== undefined && task.connectionId !== connectionId) continue;
+      if (workspaceId !== undefined && task.workspaceId !== workspaceId) continue;
+      if (task.outputBytes > task.readBytes) tasks.push(task);
     }
     tasks.sort((left, right) => {
       const leftFinished = left.finishedAt === undefined ? 0 : 1;
@@ -341,8 +347,8 @@ export class TaskManager {
 
   /** Cancel an interrupted initial call so it cannot silently leave an unreported background task. */
   async execute(connectionId: string, command: string, cwd: string | undefined, waitMs: number, signal?: AbortSignal,
-    viewObservation = 0): Promise<TaskResult> {
-    const id = await this.start(connectionId, command, cwd, signal, viewObservation);
+    context: CommandContext = {}): Promise<TaskResult> {
+    const id = await this.start(connectionId, command, cwd, signal, context);
     try {
       await this.wait(this.get(id), waitMs, signal);
       checkAbort(signal);

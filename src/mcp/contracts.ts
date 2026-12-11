@@ -1,134 +1,138 @@
 /** Public input schemas shared by MCP registration, documentation, and tests. */
 import { z } from "zod";
-import { cleanString, connectSchema } from "../config";
+import { cleanString, hostField, portField, userField } from "../config";
 
-const shortId = z.string().refine((value) => /^[a-f0-9]{8}$/.test(value), "Use the short ID returned by ssh_connect");
-export const connectionId = shortId.describe("Short connection_id returned by ssh_connect in this MCP instance.");
-const taskId = z.string().refine((value) => /^task_[a-f0-9]{8}$/.test(value), "Use the task_id returned by ssh_bash, ssh_upload, or ssh_download")
-  .describe("Task handle returned by a command or transfer; unique within this MCP instance.");
-const taskScope = { task_id: taskId };
-const workspaceId = z.string().refine((value) => /^ws_[a-f0-9]{8}$/.test(value), "Use the workspace_id returned by ssh_workspace_open")
-  .describe("Workspace handle returned by ssh_workspace_open in this MCP instance.");
-const operationScope = { connection_id: connectionId.optional(), workspace_id: workspaceId.optional() };
-const scopeMessage = "Provide exactly one connection_id or workspace_id";
+const workspaceId = z.string()
+  .refine((value) => /^ws_[a-f0-9]{8}$/.test(value), "Use a workspace_id returned by workspace_open");
 
-/** Keep a portable object schema; enforce scope exclusivity when validating the request. */
-function validOperationScope(value: { connection_id?: string | undefined; workspace_id?: string | undefined }): boolean {
-  return (value.connection_id !== undefined) !== (value.workspace_id !== undefined);
-}
+const taskId = z.string()
+  .refine((value) => /^task_[a-f0-9]{8}$/.test(value), "Use a task_id returned by bash or transfer");
 
-export const connectionContracts = {
-  ssh_discover: {
-    input: z.strictObject({}),
-  },
-  ssh_connect: {
-    input: connectSchema,
-  },
-  ssh_sessions: {
-    input: z.strictObject({}),
-  },
-  ssh_close: {
-    input: z.strictObject({ connection_id: connectionId }),
-  },
+const hostOrConnectionTarget = hostField.refine(
+  (value) => !/^(?:ws|task)_[a-fA-F0-9]{8}$/.test(value) && (!/^conn_[a-fA-F0-9]{8}$/.test(value) || /^conn_[a-f0-9]{8}$/.test(value)),
+  "Use a host name (e.g. dev-server or local) or conn_ handle",
+);
+
+const anyTarget = hostField.refine(
+  (value) =>
+    !/^task_[a-fA-F0-9]{8}$/.test(value) &&
+    (!/^ws_[a-fA-F0-9]{8}$/.test(value) || /^ws_[a-f0-9]{8}$/.test(value)) &&
+    (!/^conn_[a-fA-F0-9]{8}$/.test(value) || /^conn_[a-f0-9]{8}$/.test(value)),
+  "Use a workspace_id, host name, or conn_ handle",
+).describe("ws_..., host name, or conn_...");
+
+const hostSchema = z.strictObject({
+  action: z.enum(["list", "connect", "close"]).default("list"),
+  target: hostOrConnectionTarget.optional().describe("Host to connect, or host / conn_... to close."),
+  user: userField.optional(),
+  port: portField.optional(),
+  timeout_seconds: z.number().min(1).max(180).optional().describe("Connect timeout seconds (default 60)."),
+  reread_profile: z.boolean().default(false).describe("Re-deliver personal rules and skills (list only)."),
+}).refine((value) => {
+  if (value.action === "list") {
+    return value.target === undefined && value.user === undefined && value.port === undefined && value.timeout_seconds === undefined;
+  }
+  if (value.action === "connect") {
+    return value.target !== undefined && !/^conn_[a-f0-9]{8}$/.test(value.target) && !value.reread_profile;
+  }
+  return value.target !== undefined && value.user === undefined && value.port === undefined &&
+    value.timeout_seconds === undefined && !value.reread_profile;
+}, "Provide valid arguments for the selected host action");
+
+const taskSchema = z.strictObject({
+  action: z.enum(["output", "stop", "list"]),
+  task_id: taskId.optional(),
+  target: anyTarget.optional().describe("Filter list to one target."),
+  wait_seconds: z.union([z.literal(-1), z.number().min(0).max(300)]).optional()
+    .describe("output only: -1 waits until finish, 0 queries now (default 30)."),
+}).refine((value) => {
+  if (value.action === "output") return value.task_id !== undefined && value.target === undefined;
+  if (value.action === "stop") return value.task_id !== undefined && value.target === undefined && value.wait_seconds === undefined;
+  return value.task_id === undefined && value.wait_seconds === undefined;
+}, "Provide valid arguments for the selected task action");
+
+export const hostContracts = {
+  host: { input: hostSchema },
 };
 
 /** Text results deliberately have no structured output schema. */
 export const commandContracts = {
-  ssh_bash: {
+  bash: {
     input: z.strictObject({
-      ...operationScope,
+      target: anyTarget,
       command: cleanString.max(131072),
-      cwd: cleanString.max(4096).optional().describe("Remote working directory, relative to the workspace root or remote HOME; defaults to that root."),
+      cwd: cleanString.max(4096).optional().describe("Working directory; defaults to workspace root or HOME."),
       run_in_background: z.boolean().default(false),
       wait_seconds: z.number().min(0).max(600).default(120),
-    }).refine(validOperationScope, scopeMessage),
-  },
-  ssh_task_output: {
-    input: z.strictObject({
-      ...taskScope,
-      wait_seconds: z.union([z.literal(-1), z.number().min(0).max(300)]).default(30)
-        .describe("Seconds to wait. Use -1 to wait until the task finishes or 0 to query immediately. Client timeouts still apply."),
     }),
   },
-  ssh_task_stop: {
-    input: z.strictObject(taskScope),
-  },
-  ssh_task_list: {
-    input: z.strictObject({ connection_id: connectionId.optional() }),
-  },
+  task: { input: taskSchema },
 };
 
 export const workspaceContracts = {
-  ssh_workspace_open: {
+  workspace_open: {
     input: z.strictObject({
-      connection_id: connectionId,
-      path: cleanString.max(4096).describe("Remote project directory; canonicalized when opened. Relative paths resolve against remote HOME."),
-      reread_rules: z.boolean().default(false)
-        .describe("Show the root AGENTS.md again and clear the history of displayed rules. Subdirectory rules appear on the next visit."),
+      target: hostOrConnectionTarget.describe("Host name or conn_...; connects lazily."),
+      path: cleanString.max(4096).describe("Existing project directory on target."),
+      reread_rules: z.boolean().default(false).describe("Re-deliver root AGENTS.md (and personal rules) and reset rule history."),
       skill_directories: z.array(cleanString.max(4096)).max(16).default([".agents/skills", ".claude/skills"])
-        .describe("Remote skill directories, resolved once from the workspace root. Defaults are .agents/skills and .claude/skills; nested directory discovery is unsupported. Absolute and ~/ paths may select shared remote skills. Use [] to disable discovery."),
+        .describe("Skill dirs resolved once from workspace root (absolute or ~/ allowed; [] disables)."),
     }),
   },
-  ssh_skill_read: {
+  skill_read: {
     input: z.strictObject({
-      ...operationScope,
-      skill_name: cleanString.max(65536)
-        .describe("Skill name from the connection or workspace catalog, such as testing or shared@testing. Copy the listed name to select its source."),
-      resource: cleanString.max(4096).default("SKILL.md")
-        .describe("Text resource relative to the listed skill directory; defaults to its SKILL.md. Does not execute scripts."),
-    }).refine(validOperationScope, scopeMessage),
+      target: workspaceId.optional().describe("Workspace ID for project skills; omit for personal skills."),
+      skill_name: cleanString.max(65536).describe("Exact name from the catalog."),
+      resource: cleanString.max(4096).default("SKILL.md").describe("Relative UTF-8 resource inside the skill dir."),
+    }),
   },
 };
 
-const remotePath = cleanString.max(4096).describe("Remote path: absolute, ~/..., or relative to cwd.");
-const localPath = cleanString.max(4096).describe("Absolute file path on the NeverSSH client host; restricted to localTransferRoots only when that list is nonempty.");
-const filePath = cleanString.max(4096).describe("Remote file path; relative to the workspace root or, with connection_id, remote HOME.");
-const transferScope = {
-  ...operationScope,
-  cwd: remotePath.optional().describe("Remote working directory; defaults to the workspace root or remote HOME. localPath always stays local."),
-  wait_seconds: z.number().min(0).max(600).default(120)
-    .describe("Seconds to wait for completion before returning a background task ID. Use 0 to return immediately; the transfer continues."),
-};
+const filePath = cleanString.max(4096);
 const hash = z.string().refine((value) => /^[a-f0-9]{64}$/.test(value), "Use a lowercase hex SHA-256").optional();
 
 /** Define every tool input once, using the configured file limit for text mutations. */
 export function createToolContracts(maxFileBytes: number) {
   return {
-    ...connectionContracts,
-    ...commandContracts,
+    ...hostContracts,
     ...workspaceContracts,
-    ssh_read_file: {
+    ...commandContracts,
+    read_file: {
       input: z.strictObject({
-        ...operationScope,
+        target: anyTarget,
         file_path: filePath,
-        offset: z.number().int().min(1).optional().describe("Starting text line, counted from 1; defaults to 1."),
-        limit: z.number().int().min(1).optional().describe("Maximum text lines to return; defaults to 2000."),
-      }).refine(validOperationScope, scopeMessage),
+        offset: z.number().int().min(1).optional().describe("1-based start line (default 1)."),
+        limit: z.number().int().min(1).optional().describe("Max lines (default 2000)."),
+      }),
     },
-    ssh_write_file: {
+    write_file: {
       input: z.strictObject({
-        ...operationScope, file_path: filePath,
+        target: anyTarget,
+        file_path: filePath,
         content: z.string().max(maxFileBytes),
-      }).refine(validOperationScope, scopeMessage),
+      }),
     },
-    ssh_edit_file: {
+    edit_file: {
       input: z.strictObject({
-        ...operationScope, file_path: filePath,
+        target: anyTarget,
+        file_path: filePath,
         old_string: cleanString.max(maxFileBytes),
         new_string: z.string().max(maxFileBytes),
         replace_all: z.boolean().default(false),
-      }).refine(validOperationScope, scopeMessage),
+      }),
     },
-    ssh_upload: {
+    transfer: {
       input: z.strictObject({
-        ...transferScope, localPath, remotePath,
-        overwrite: z.boolean().default(false), expectedSha256: hash,
-      }).refine(validOperationScope, scopeMessage),
-    },
-    ssh_download: {
-      input: z.strictObject({
-        ...transferScope, remotePath, localPath, overwrite: z.boolean().default(false),
-      }).refine(validOperationScope, scopeMessage),
+        target: anyTarget,
+        direction: z.enum(["upload", "download"]),
+        local_path: cleanString.max(4096).describe("Absolute path on the MCP host."),
+        remote_path: cleanString.max(4096).describe("Path on target (absolute, ~/, or relative to cwd)."),
+        cwd: cleanString.max(4096).optional(),
+        overwrite: z.boolean().default(false),
+        expected_sha256: hash.describe("Expected target SHA-256 hex (upload only)."),
+        wait_seconds: z.number().min(0).max(600).default(120),
+      }).refine((value) => value.direction === "upload" || value.expected_sha256 === undefined,
+        "expected_sha256 is only supported for upload"),
     },
   };
 }

@@ -8,6 +8,67 @@ LATEST_FILE="$CACHE/latest"
 mkdir -p "$CACHE"
 chmod 700 "$CACHE" 2>/dev/null || true
 
+# Verify Node.js meets the >=22 requirement without initializing V8.
+node_supported() {
+  ver=$("$1" -v 2>/dev/null) || return 1
+  ver=${ver#v}
+  major=${ver%%.*}
+  case "$major" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$major" -ge 22 ]
+}
+
+# A 0.x bundle uses Bun APIs. Node.js support started with v1.0.0.
+runtime_for_tag() {
+  case "$1" in
+    v0.*)
+      [ -n "$bun_bin" ] || return 1
+      printf '%s\n' "$bun_bin"
+      ;;
+    *) printf '%s\n' "${node_bin:-$bun_bin}" ;;
+  esac
+}
+
+# Release assets are named neverssh.js. The local extension identifies modern bundles as ESM.
+bundle_path() {
+  case "$1" in
+    v0.*) printf '%s/%s/neverssh.js\n' "$CACHE" "$1" ;;
+    *) printf '%s/%s/neverssh.mjs\n' "$CACHE" "$1" ;;
+  esac
+}
+
+existing_bundle() {
+  file=$(bundle_path "$1")
+  if [ ! -f "$file" ]; then file="$CACHE/$1/neverssh.js"; fi
+  [ -f "$file" ] || return 1
+  printf '%s\n' "$file"
+}
+
+# An immutable pre-migration cache can contain only the v1 .js entry. Keep MCP's stdin and PID.
+run_unmigrated_bundle() {
+  if [ -n "$bun_bin" ]; then exec "$bun_bin" "$@"; fi
+  # Node must load the entry as ESM even under a CommonJS package. Leave dependencies alone.
+  exec "$node_bin" --import 'data:text/javascript,
+    import { register } from "node:module";
+    register("data:text/javascript," + encodeURIComponent(`
+      export async function resolve(specifier, context, nextResolve) {
+        const result = await nextResolve(specifier, context);
+        if (context.parentURL) return result;
+        return { ...result, format: "module" };
+      }
+    `));' "$@"
+}
+
+node_bin=$(command -v node 2>/dev/null) || node_bin=""
+if [ -n "$node_bin" ] && ! node_supported "$node_bin"; then node_bin=""; fi
+bun_bin=$(command -v bun 2>/dev/null) || bun_bin="${BUN_INSTALL:-$HOME/.bun}/bin/bun"
+if [ ! -x "$bun_bin" ]; then bun_bin=""; fi
+if [ -z "$node_bin" ] && [ -z "$bun_bin" ]; then
+  echo "neverssh: requires Node.js >= 22 or Bun >= 1.3" >&2
+  exit 1
+fi
+
 # Keep release tags inside one cache directory, including tags read from an older pointer.
 valid_tag() {
   case "$1" in
@@ -25,14 +86,20 @@ recorded_tag() {
   fi
 }
 
-# Find a complete cached bundle when the recorded tag is missing or unusable.
-newest_cached_tag() {
+# Prefer the recorded release, then the most recent complete bundle this machine can run.
+cached_bundle() {
+  preferred=$(recorded_tag)
+  if [ -n "$preferred" ] && runtime_for_tag "$preferred" >/dev/null; then
+    existing_bundle "$preferred" && return 0
+  fi
   newest=""
-  for file in "$CACHE"/v*/neverssh.js; do
-    if [ ! -f "$file" ]; then continue; fi
-    if [ -z "$newest" ] || [ "$file" -nt "$CACHE/$newest/neverssh.js" ]; then
-      newest=${file#"$CACHE"/}
-      newest=${newest%/neverssh.js}
+  for directory in "$CACHE"/v*; do
+    [ -d "$directory" ] || continue
+    candidate=${directory##*/}
+    runtime_for_tag "$candidate" >/dev/null || continue
+    file=$(existing_bundle "$candidate") || continue
+    if [ -z "$newest" ] || [ "$file" -nt "$newest" ]; then
+      newest=$file
     fi
   done
   if [ -n "$newest" ]; then printf '%s\n' "$newest"; fi
@@ -46,63 +113,73 @@ resolve_tag() {
   if valid_tag "$tag"; then printf '%s\n' "$tag"; fi
 }
 
-# Isolate staging and traps for each refresh. Every failure is explicit because callers may
-# use this function in a condition, where POSIX shells disable errexit throughout the function.
-cache_release() (
-  tag=$1
-  file="$CACHE/$tag/neverssh.js"
+# Publish a command's stdout only after it succeeds. Interrupted writers clean up their own staging.
+write_atomic() (
+  destination=$1
+  shift
   tmp=""
-  latest_tmp=""
-  cleanup() {
-    if [ -n "$tmp" ]; then rm -f "$tmp"; fi
-    if [ -n "$latest_tmp" ]; then rm -f "$latest_tmp"; fi
-  }
-  trap cleanup EXIT
+  trap 'if [ -n "$tmp" ]; then rm -f "$tmp"; fi' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  tmp=$(mktemp "$destination.XXXXXX") || exit 1
+  "$@" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$destination" || exit 1
+  tmp=""
+)
 
-  # Publish a complete bundle atomically, keeping failed downloads out of discovery.
+cache_release() (
+  tag=$1
+  file=$(bundle_path "$tag")
   if [ ! -f "$file" ]; then
     mkdir -p "$CACHE/$tag" || exit 1
     chmod 700 "$CACHE/$tag" 2>/dev/null || true
-    tmp=$(mktemp "$file.XXXXXX") || exit 1
-    if curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 120 \
-        "https://github.com/$REPO/releases/download/$tag/neverssh.js" -o "$tmp" && \
-        chmod 600 "$tmp" && mv -f "$tmp" "$file"; then
-      tmp=""
+    previous="$CACHE/$tag/neverssh.js"
+    if [ -f "$previous" ]; then
+      write_atomic "$file" cat "$previous" || exit 1
     else
-      exit 1
+      write_atomic "$file" curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 120 \
+        "https://github.com/$REPO/releases/download/$tag/neverssh.js" || exit 1
     fi
   fi
-
-  # Concurrent starts always read a whole pointer to an already usable bundle.
-  latest_tmp=$(mktemp "$CACHE/latest.XXXXXX") || exit 1
-  printf '%s\n' "$tag" > "$latest_tmp" || exit 1
-  mv -f "$latest_tmp" "$LATEST_FILE" || exit 1
-  latest_tmp=""
+  write_atomic "$LATEST_FILE" printf '%s\n' "$tag"
 )
 
 # Detach refresh from MCP stdio so it cannot delay startup or keep the client connection open.
 refresh_in_background() {
   (
     tag=$(resolve_tag)
-    if [ -n "$tag" ]; then cache_release "$tag" || exit 1; fi
+    if [ -n "$tag" ] && runtime_for_tag "$tag" >/dev/null; then cache_release "$tag" || exit 1; fi
   ) </dev/null >/dev/null 2>&1 &
 }
 
-tag=$(recorded_tag)
-if [ -z "$tag" ] || [ ! -f "$CACHE/$tag/neverssh.js" ]; then tag=$(newest_cached_tag); fi
-if [ -n "$tag" ]; then
-  refresh_in_background
+cached=$(cached_bundle)
+if [ -n "$cached" ]; then
+  directory=${cached%/*}
+  tag=${directory##*/}
 else
-  # Only an empty cache requires this start to wait for the network.
   tag=$(resolve_tag)
   if [ -z "$tag" ]; then
-    echo "neverssh: GitHub is unreachable and no release is cached" >&2
+    if [ -z "$bun_bin" ]; then
+      echo "neverssh: GitHub is unreachable and no Node-compatible release is cached. 0.x releases require Bun." >&2
+    else
+      echo "neverssh: GitHub is unreachable and no release is cached" >&2
+    fi
     exit 1
   fi
+fi
+
+runtime=$(runtime_for_tag "$tag") || {
+  echo "neverssh: $tag requires Bun. Node.js support starts with v1.0.0." >&2
+  exit 1
+}
+bundle=$(bundle_path "$tag")
+if [ -n "$cached" ]; then
+  refresh_in_background
+  if [ "$cached" != "$bundle" ] && ! write_atomic "$bundle" cat "$cached" 2>/dev/null && [ ! -f "$bundle" ]; then
+    run_unmigrated_bundle "$cached" "$@"
+  fi
+else
   cache_release "$tag"
 fi
 
-exec bun "$CACHE/$tag/neverssh.js" "$@"
+exec "$runtime" "$bundle" "$@"

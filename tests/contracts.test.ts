@@ -3,7 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Client, InMemoryTransport, type Tool } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { configSchema } from "../src/config";
-import { commandContracts, connectionContracts, createToolContracts, workspaceContracts } from "../src/mcp/contracts";
+import { commandContracts, createToolContracts, hostContracts, workspaceContracts } from "../src/mcp/contracts";
 import { errorText, ToolError } from "../src/errors";
 import * as format from "../src/mcp/operation-text";
 import { createServer } from "../src/mcp/server";
@@ -16,13 +16,12 @@ const toolContracts = createToolContracts(config.maxFileBytes);
 const runtime = new Runtime(config);
 const client = new Client({ name: "neverssh-contract-test", version: "1.0.0" });
 let tools: Tool[];
-const scopedRequests = [
-  { name: "ssh_bash", args: { command: "true" } },
-  { name: "ssh_read_file", args: { file_path: "src/main.ts" } },
-  { name: "ssh_write_file", args: { file_path: "src/main.ts", content: "" } },
-  { name: "ssh_edit_file", args: { file_path: "src/main.ts", old_string: "old", new_string: "new" } },
-  { name: "ssh_upload", args: { localPath: "/tmp/in", remotePath: "assets/in" } },
-  { name: "ssh_download", args: { remotePath: "assets/out", localPath: "/tmp/out" } },
+const targetedRequests = [
+  { name: "bash", args: { command: "true" } },
+  { name: "read_file", args: { file_path: "src/main.ts" } },
+  { name: "write_file", args: { file_path: "src/main.ts", content: "" } },
+  { name: "edit_file", args: { file_path: "src/main.ts", old_string: "old", new_string: "new" } },
+  { name: "transfer", args: { direction: "upload", local_path: "/tmp/in", remote_path: "assets/in" } },
 ] as const;
 
 beforeAll(async () => {
@@ -42,28 +41,32 @@ test("documentation field tables are generated from the registered MCP contracts
   expect(result.exitCode, result.stderr.toString()).toBe(0);
 });
 
-test("interface document covers every registered tool", async () => {
+test("interface document covers every registered v1.0 tool", async () => {
   const source = await Bun.file(new URL("../docs/interfaces.md", import.meta.url)).text();
   const headings = source.split(/^## /m).slice(1).map((section) => section.slice(0, section.indexOf("\n")));
   expect(Object.keys(toolContracts).sort()).toEqual(tools.map(({ name }) => name).sort());
-  expect(Object.keys(toolContracts)).toHaveLength(15);
-  expect(headings.filter((heading) => heading.startsWith("ssh_")).sort()).toEqual(tools.map(({ name }) => name).sort());
+  expect(Object.keys(toolContracts)).toHaveLength(9);
   for (const { name, outputSchema } of tools) {
+    expect(name.startsWith("ssh_"), name).toBe(false);
     expect(headings.filter((heading) => heading === name), name).toHaveLength(1);
     expect(outputSchema, name).toBeUndefined();
   }
 });
 
-test("project operations accept exactly one scope and retain strict portable input schemas", () => {
-  for (const { name, args } of scopedRequests) {
+test("targeted operations accept workspace, host, or conn_ target and retain strict portable schemas", () => {
+  for (const { name, args } of targetedRequests) {
     const input = toolContracts[name].input;
-    expect(input.safeParse({ ...args, connection_id: "1234abcd" }).success, name).toBe(true);
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234" }).success, name).toBe(true);
+    expect(input.safeParse({ ...args, target: "dev-server" }).success, name).toBe(true);
+    expect(input.safeParse({ ...args, target: "local" }).success, name).toBe(true);
+    expect(input.safeParse({ ...args, target: "conn_1234abcd" }).success, name).toBe(true);
+    expect(input.safeParse({ ...args, target: "ws_abcd1234" }).success, name).toBe(true);
     expect(input.safeParse(args).success, name).toBe(false);
-    expect(input.safeParse({ ...args, connection_id: "1234abcd", workspace_id: "ws_abcd1234" }).success, name).toBe(false);
-    expect(input.safeParse({ ...args, workspace_id: "abcd1234" }).success, name).toBe(false);
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", host: "other" }).success, name).toBe(false);
-    expect(input.safeParse({ ...args, workspace_id: "ws_abcd1234", workspace_rules_ack: "1a".repeat(32) }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "task_abcd1234" }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "ws_ABCD1234" }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "conn_ABCD1234" }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "ws_abcd1234", connection_id: "1234abcd" }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "ws_abcd1234", workspace_id: "ws_abcd1234" }).success, name).toBe(false);
+    expect(input.safeParse({ ...args, target: "ws_abcd1234", workspace_rules_ack: "1a".repeat(32) }).success, name).toBe(false);
   }
   for (const { name, inputSchema } of tools) {
     expect(inputSchema.type, name).toBe("object");
@@ -72,53 +75,41 @@ test("project operations accept exactly one scope and retain strict portable inp
   }
 });
 
-test("MCP rejects ambiguous scopes before execution and workspace failures remain text-only", async () => {
-  for (const { name, args } of scopedRequests) {
-    for (const scope of [{}, { connection_id: "1234abcd", workspace_id: "ws_abcd1234" }]) {
-      const response = await client.callTool({ name, arguments: { ...args, ...scope } });
-      expect(response.isError, name).toBe(true);
-      expect(response.structuredContent, name).toBeUndefined();
-      expect(response.content.every((item) => item.type === "text"), name).toBe(true);
-      expect(response.content.map((item) => item.type === "text" ? item.text : "").join("\n"), name).toContain("exactly one");
-    }
-  }
-  for (const { name, args } of [
-    { name: "ssh_workspace_open", args: { connection_id: "1234abcd", path: "/srv/app" } },
-    { name: "ssh_skill_read", args: { workspace_id: "ws_abcd1234", skill_name: "testing" } },
+test("MCP rejects unknown handles and disabled personal skills cleanly with text-only errors", async () => {
+  for (const { name, args, code } of [
+    { name: "workspace_open", args: { target: "conn_1234abcd", path: "/srv/app" }, code: "CONNECTION_NOT_FOUND" },
+    { name: "skill_read", args: { target: "ws_abcd1234", skill_name: "testing" }, code: "WORKSPACE_NOT_FOUND" },
+    { name: "skill_read", args: { skill_name: "review" }, code: "PROFILE_DISABLED" },
+    { name: "host", args: { action: "close", target: "conn_1234abcd" }, code: "CONNECTION_NOT_FOUND" },
   ]) {
     const response = await client.callTool({ name, arguments: args });
     expect(response.isError, name).toBe(true);
     expect(response.structuredContent, name).toBeUndefined();
     expect(response.content.every((item) => item.type === "text"), name).toBe(true);
-    expect(response.content.map((item) => item.type === "text" ? item.text : "").join("\n"), name).toMatch(/^Error: (?:CONNECTION_NOT_FOUND|WORKSPACE_NOT_FOUND)\n/);
+    expect(response.content.map((item) => item.type === "text" ? item.text : "").join("\n"), name).toMatch(new RegExp(`^Error: ${code}\\n`));
   }
 });
 
-test("workspace contracts validate handles, defaults, bounded lists, and unknown fields", () => {
-  const open = workspaceContracts.ssh_workspace_open.input;
-  const read = workspaceContracts.ssh_skill_read.input;
-  const scope = { workspace_id: "ws_abcd1234" };
-  expect(open.parse({ connection_id: "1234abcd", path: "/srv/app" })).toEqual({
-    connection_id: "1234abcd", path: "/srv/app", reread_rules: false, skill_directories: [".agents/skills", ".claude/skills"],
+test("workspace and skill contracts validate handles, defaults, bounded lists, and unknown fields", () => {
+  const open = workspaceContracts.workspace_open.input;
+  const read = workspaceContracts.skill_read.input;
+  expect(open.parse({ target: "dev-server", path: "/srv/app" })).toEqual({
+    target: "dev-server", path: "/srv/app", reread_rules: false, skill_directories: [".agents/skills", ".claude/skills"],
   });
-  expect(open.safeParse({ connection_id: "1234abcd", path: "/srv/app", skill_directories: [] }).success).toBe(true);
-  expect(open.safeParse({ connection_id: "1234abcd", path: "/srv/app", skill_directories: Array(17).fill("skills") }).success).toBe(false);
-  expect(open.safeParse({ connection_id: "1234abcd", path: "/srv/app", workspace_id: scope.workspace_id }).success).toBe(false);
-  const skill = { ...scope, skill_name: "testing" };
-  const personal = { connection_id: "1234abcd", skill_name: "testing" };
-  expect(read.parse(personal)).toEqual({ ...personal, resource: "SKILL.md" });
-  expect(read.safeParse({ ...personal, ...scope }).success).toBe(false);
-  expect(read.safeParse({ skill_name: "testing" }).success).toBe(false);
-  expect(read.parse(skill)).toEqual({ ...skill, resource: "SKILL.md" });
-  expect(read.safeParse({ ...skill, resource: "references/checks.md" }).success).toBe(true);
-  expect(read.safeParse({ ...skill, resource: "" }).success).toBe(false);
-  expect(read.safeParse({ ...skill, skill_name: "" }).success).toBe(false);
-  expect(read.safeParse({ ...skill, skill_name: "x".repeat(65537) }).success).toBe(false);
-  expect(read.safeParse({ ...skill, skill_name: "shared@testing" }).success).toBe(true);
-  expect(read.safeParse({ ...skill, skill_id: "skill_0123456789abcdef" }).success).toBe(false);
-  expect(read.safeParse({ ...skill, execute: true }).success).toBe(false);
-  for (const workspace_id of ["abcd1234", "ws_ABCD1234", "task_abcd1234"]) {
-    expect(read.safeParse({ ...skill, workspace_id }).success).toBe(false);
+  expect(open.safeParse({ target: "conn_1234abcd", path: "/srv/app", skill_directories: [] }).success).toBe(true);
+  expect(open.safeParse({ target: "ws_abcd1234", path: "/srv/app" }).success).toBe(false);
+  expect(open.safeParse({ target: "dev-server", path: "/srv/app", skill_directories: Array(17).fill("skills") }).success).toBe(false);
+  const projectSkill = { target: "ws_abcd1234", skill_name: "testing" };
+  expect(read.parse(projectSkill)).toEqual({ ...projectSkill, resource: "SKILL.md" });
+  expect(read.parse({ skill_name: "review" })).toEqual({ skill_name: "review", resource: "SKILL.md" });
+  expect(read.safeParse({ ...projectSkill, resource: "references/checks.md" }).success).toBe(true);
+  expect(read.safeParse({ ...projectSkill, resource: "" }).success).toBe(false);
+  expect(read.safeParse({ ...projectSkill, skill_name: "" }).success).toBe(false);
+  expect(read.safeParse({ ...projectSkill, skill_name: "x".repeat(65537) }).success).toBe(false);
+  expect(read.safeParse({ ...projectSkill, skill_name: "shared@testing" }).success).toBe(true);
+  expect(read.safeParse({ ...projectSkill, execute: true }).success).toBe(false);
+  for (const target of ["dev-server", "conn_1234abcd", "ws_ABCD1234", "task_abcd1234"]) {
+    expect(read.safeParse({ skill_name: "testing", target }).success).toBe(false);
   }
 });
 
@@ -128,7 +119,6 @@ test("all documented requests validate against registered inputs and results use
   expect(source).not.toMatch(/<!-{2}/);
   const sections = source.split(/^## /m).slice(1);
   for (const { name, inputSchema } of tools) {
-    // The server publishes generated JSON Schemas; the SDK types nested values more broadly than Zod.
     const input = z.fromJSONSchema(inputSchema as Parameters<typeof z.fromJSONSchema>[0]);
     const contract = toolContracts[name as keyof typeof toolContracts];
     const matches = sections.filter((section) => section.startsWith(`${name}\n`));
@@ -150,12 +140,6 @@ test("all documented requests validate against registered inputs and results use
         const text = /^\x60\x60\x60text\n([\s\S]*?)\x60\x60\x60/m.exec(example)?.[1];
         expect(text, name).toBeDefined();
         expect(text!.trim().length, name).toBeGreaterThan(0);
-        if (name === "ssh_task_list") {
-          expect(text).toMatch(/^task_[a-f0-9]{8}  /m);
-        } else if (name.startsWith("ssh_task_") || name === "ssh_bash") {
-          if (text!.includes("Task:")) expect(text).toMatch(/^Task: task_[a-f0-9]{8}/m);
-          if (name !== "ssh_bash" && !/^Type: (upload|download)$/m.test(text!)) expect(text).toMatch(/^Exit code: /m);
-        }
         outputs++;
       }
     }
@@ -170,164 +154,144 @@ test("all documented requests validate against registered inputs and results use
 
 test("file input limits follow the configured byte budget without weakening strict contracts", () => {
   const contracts = createToolContracts(1024);
-  const file = { connection_id: "1234abcd", file_path: "/srv/app/file.txt" };
-  expect(contracts.ssh_write_file.input.safeParse({ ...file, content: "x".repeat(1024) }).success).toBe(true);
-  expect(contracts.ssh_write_file.input.safeParse({ ...file, content: "x".repeat(1025) }).success).toBe(false);
+  const file = { target: "dev-server", file_path: "/srv/app/file.txt" };
+  expect(contracts.write_file.input.safeParse({ ...file, content: "x".repeat(1024) }).success).toBe(true);
+  expect(contracts.write_file.input.safeParse({ ...file, content: "x".repeat(1025) }).success).toBe(false);
   const edit = { ...file, old_string: "x", new_string: "y" };
   for (const field of ["old_string", "new_string"]) {
-    expect(contracts.ssh_edit_file.input.safeParse({ ...edit, [field]: "x".repeat(1024) }).success).toBe(true);
-    expect(contracts.ssh_edit_file.input.safeParse({ ...edit, [field]: "x".repeat(1025) }).success).toBe(false);
+    expect(contracts.edit_file.input.safeParse({ ...edit, [field]: "x".repeat(1024) }).success).toBe(true);
+    expect(contracts.edit_file.input.safeParse({ ...edit, [field]: "x".repeat(1025) }).success).toBe(false);
   }
-  expect(contracts.ssh_write_file.input.safeParse({ ...file, content: "", overwrite: true }).success).toBe(false);
-  expect(contracts.ssh_edit_file.input.safeParse({ ...edit, old_string: "" }).success).toBe(false);
-  expect(contracts.ssh_edit_file.input.safeParse({ ...edit, old_string: "\0" }).success).toBe(false);
-  expect(contracts.ssh_upload.input.safeParse({
-    connection_id: file.connection_id, localPath: "/tmp/in", remotePath: "/srv/out", expectedSha256: "a".repeat(64),
+  expect(contracts.write_file.input.safeParse({ ...file, content: "", overwrite: true }).success).toBe(false);
+  expect(contracts.edit_file.input.safeParse({ ...edit, old_string: "" }).success).toBe(false);
+  expect(contracts.edit_file.input.safeParse({ ...edit, old_string: "\0" }).success).toBe(false);
+  expect(contracts.transfer.input.safeParse({
+    target: "dev-server", direction: "upload", local_path: "/tmp/in", remote_path: "/srv/out", expected_sha256: "a".repeat(64),
   }).success).toBe(true);
-  expect(contracts.ssh_upload.input.safeParse({
-    connection_id: file.connection_id, localPath: "/tmp/in", remotePath: "/srv/out", expectedSha256: "A".repeat(64),
+  expect(contracts.transfer.input.safeParse({
+    target: "dev-server", direction: "upload", local_path: "/tmp/in", remote_path: "/srv/out", expected_sha256: "A".repeat(64),
+  }).success).toBe(false);
+  expect(contracts.transfer.input.safeParse({
+    target: "dev-server", direction: "download", local_path: "/tmp/out", remote_path: "/srv/in", expected_sha256: "a".repeat(64),
   }).success).toBe(false);
 });
 
 test("registered file inputs honor a non-default maxFileBytes budget", async () => {
-  const runtime = new Runtime(configSchema.parse({ maxFileBytes: 1024 }));
-  const client = new Client({ name: "neverssh-file-limit-test", version: "1.0.0" });
+  const customRuntime = new Runtime(configSchema.parse({ maxFileBytes: 1024 }));
+  const customClient = new Client({ name: "neverssh-file-limit-test", version: "1.0.0" });
   try {
     const [local, remote] = InMemoryTransport.createLinkedPair();
-    await createServer(runtime).connect(remote);
-    await client.connect(local);
-    const tools = (await client.listTools()).tools;
+    await createServer(customRuntime).connect(remote);
+    await customClient.connect(local);
+    const listed = (await customClient.listTools()).tools;
     for (const [name, field] of [
-      ["ssh_write_file", "content"], ["ssh_edit_file", "old_string"], ["ssh_edit_file", "new_string"],
+      ["write_file", "content"], ["edit_file", "old_string"], ["edit_file", "new_string"],
     ] as const) {
-      const tool = tools.find((tool) => tool.name === name)!;
+      const tool = listed.find((entry) => entry.name === name)!;
       const input = z.fromJSONSchema(tool.inputSchema as Parameters<typeof z.fromJSONSchema>[0]);
-      const args = { connection_id: "1234abcd", file_path: "/srv/file.txt", ...(name === "ssh_edit_file" ? { old_string: "x", new_string: "y" } : {}) };
+      const args = { target: "dev-server", file_path: "/srv/file.txt", ...(name === "edit_file" ? { old_string: "x", new_string: "y" } : {}) };
       expect(input.safeParse({ ...args, [field]: "x".repeat(1024) }).success, `${name}.${field}`).toBe(true);
       expect(input.safeParse({ ...args, [field]: "x".repeat(1025) }).success, `${name}.${field}`).toBe(false);
     }
   } finally {
-    await client.close();
-    await runtime.close();
+    await customClient.close();
+    await customRuntime.close();
   }
 });
 
-test("connection, file, and transfer return examples match their text formatters", async () => {
+test("host, file, transfer, workspace, and skill return examples match their formatters", async () => {
   const source = await Bun.file(new URL("../docs/interfaces.md", import.meta.url)).text();
   const sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-  const examples = {
-    ssh_discover: format.discoverText({ servers: [{ host: "dev-server" }, { host: "build-server" }] }),
-    ssh_connect: format.connectText({ connection_id: "7a2c9d4f" }),
-    ssh_sessions: format.sessionsText({ sessions: [{ connection_id: "7a2c9d4f", host: "dev-server", user: "developer", port: 2222 }] }),
-    ssh_close: format.closeText({ connection_id: "7a2c9d4f", remote_cleanup: "confirmed" }),
-    ssh_read_file: format.readText({ content: 'import { createServer } from "node:http";\n\n', startLine: 1, totalLines: 2 }),
-    ssh_write_file: format.writeText({ path: "/srv/app/notes.txt", created: true }),
-    ssh_edit_file: format.editText({
-      path: "/srv/app/notes.txt", replacements: 1, preview: { lines: [{ line: 1, text: "world" }], truncated: false },
-    }),
-    ssh_upload: format.uploadText({ path: "/srv/app/assets/logo.png", localPath: "/Users/me/transfer/logo.png", bytesWritten: 2048, sha256 }),
-    ssh_download: format.downloadText({ path: "/srv/app/build/app.tar.gz", localPath: "/Users/me/transfer/app.tar.gz", size: 4096, sha256 }),
-  };
-  for (const [name, expected] of Object.entries(examples)) {
-    const section = source.split(/^## /m).find((section) => section.startsWith(`${name}\n`))!;
-    const output = section.split(/^#### 返回[^\n]*\n/m)[1]!;
-    const text = /^\x60\x60\x60text\n([\s\S]*?)\x60\x60\x60/m.exec(output)?.[1];
-    expect(text, name).toBe(expected + "\n");
-  }
-});
-
-test("workspace and skill return examples match their typed text formatters", async () => {
-  const source = await Bun.file(new URL("../docs/interfaces.md", import.meta.url)).text();
   const base: WorkspaceContext = {
-    workspace_id: "ws_b8e3a160", connection_id: "7a2c9d4f", execution: "remote", root: "/srv/app", paths: ["/srv/app"],
+    workspace_id: "ws_b8e3a160", connection_id: "conn_7a2c9d4f", execution: "remote", root: "/srv/app", paths: ["/srv/app"],
     instructions: [], rule_scopes: ["/srv/app"], skills: [], project_files: [], git: null, warnings: [],
   };
-  const examples = {
-    ssh_workspace_open: contextText(base, { updated: base.instructions, removed: [] }),
-    ssh_skill_read: skillText({
-      workspace_id: base.workspace_id, connection_id: base.connection_id, name: "testing",
+  const examples: Record<string, string[]> = {
+    host: [
+      format.hostListText([
+        { kind: "host", host: "dev-server", status: "available" },
+        { kind: "host", host: "build-server", status: "connected", connection_id: "conn_7a2c9d4f", user: "developer", port: 2222 },
+      ]),
+      format.connectText({ connection_id: "conn_7a2c9d4f", host: "dev-server", user: "developer", port: 2222, direct_host: false }),
+      format.closeText({ connection_id: "conn_7a2c9d4f", remote_cleanup: "confirmed" }),
+    ],
+    workspace_open: [contextText(base, { updated: base.instructions, removed: [] })],
+    skill_read: [skillText({
+      workspace_id: base.workspace_id, name: "testing",
       path: "/srv/app/.agents/skills/testing/SKILL.md", directory: "/srv/app/.agents/skills/testing", execution: "remote",
       sha256: "8106f68136f6187738e3ecb429a8c94e31ed763e9dd40cf57ef7e64aa5421504",
       content: "---\nname: testing\ndescription: Run project checks.\n---\nRead references/checks.md before running tests.\n",
       resources: ["SKILL.md", "references/checks.md"], warnings: [],
-    }),
+    })],
+    read_file: [format.readText({ content: 'import { createServer } from "node:http";\n\n', startLine: 1, totalLines: 2 })],
+    write_file: [format.writeText({ path: "/srv/app/notes.txt", created: true })],
+    edit_file: [format.editText({
+      path: "/srv/app/notes.txt", replacements: 1, preview: { lines: [{ line: 1, text: "world" }], truncated: false },
+    })],
+    transfer: [
+      format.uploadText({ path: "/srv/app/assets/logo.png", localPath: "/Users/me/transfer/logo.png", bytesWritten: 2048, sha256 }),
+      format.downloadText({ path: "/srv/app/build/app.tar.gz", localPath: "/Users/me/transfer/app.tar.gz", size: 4096, sha256 }),
+    ],
   };
-  for (const [name, expected] of Object.entries(examples)) {
-    const section = source.split(/^## /m).find((section) => section.startsWith(`${name}\n`))!;
-    const output = section.split(/^#### 返回[^\n]*\n/m)[1]!;
-    const text = /^\x60\x60\x60text\n([\s\S]*?)\x60\x60\x60/m.exec(output)?.[1];
-    expect(text, name).toBe(expected + "\n");
+  for (const [name, expectedList] of Object.entries(examples)) {
+    const section = source.split(/^## /m).find((entry) => entry.startsWith(`${name}\n`))!;
+    const blocks = section.split(/^#### 返回[^\n]*\n/m).slice(1);
+    expect(blocks.length, name).toBeGreaterThanOrEqual(expectedList.length);
+    for (let index = 0; index < expectedList.length; index++) {
+      const text = /^\x60\x60\x60text\n([\s\S]*?)\x60\x60\x60/m.exec(blocks[index]!)?.[1];
+      expect(text, `${name}[${index}]`).toBe(expectedList[index] + "\n");
+    }
   }
 });
 
-test("Bash contracts expose only the execution controls and typed task handles", () => {
-  const bashScope = { connection_id: "1234abcd" };
-  const taskScope = { task_id: "task_abcd1234" };
-  const bash = commandContracts.ssh_bash.input;
-  const defaults = bash.parse({ connection_id: bashScope.connection_id, command: "make test" });
-  expect(defaults).toEqual({ connection_id: bashScope.connection_id, command: "make test", run_in_background: false, wait_seconds: 120 });
-  for (const option of [
-    { timeout_seconds: 600 }, { timeout_ms: 1000 }, { wait_ms: 0 }, { env: { CI: "1" } },
-    { shell: "/bin/bash" }, { host: "other" }, { description: "run tests" }, { wait_seconds: -1 },
-  ]) expect(bash.safeParse({ ...defaults, ...option }).success).toBe(false);
-  const output = commandContracts.ssh_task_output.input;
-  expect(output.parse(taskScope)).toEqual({ ...taskScope, wait_seconds: 30 });
-  expect(output.parse({ ...taskScope, wait_seconds: -1 })).toEqual({ ...taskScope, wait_seconds: -1 });
-  expect(output.safeParse({ ...taskScope, wait_seconds: "-1" }).success).toBe(false);
-  expect(commandContracts.ssh_task_stop.input.parse(taskScope)).toEqual(taskScope);
-  expect(commandContracts.ssh_task_list.input.parse({})).toEqual({});
-  expect(commandContracts.ssh_task_list.input.parse({ connection_id: "1234abcd" })).toEqual({ connection_id: "1234abcd" });
-  expect(commandContracts.ssh_task_list.input.safeParse({ task_id: "task_abcd1234" }).success).toBe(false);
-  expect(commandContracts.ssh_task_list.input.safeParse({ include_finished: true }).success).toBe(false);
-  for (const task_id of ["abcd1234", "1234abcd", crypto.randomUUID(), "task_ABCD1234"]) {
-    expect(commandContracts.ssh_task_stop.input.safeParse({ task_id }).success).toBe(false);
-  }
-  expect(commandContracts.ssh_task_stop.input.safeParse({ ...taskScope, connection_id: "1234abcd" }).success).toBe(false);
-  expect(output.safeParse({ ...taskScope, cursor: 0 }).success).toBe(false);
-  expect(commandContracts.ssh_task_stop.input.safeParse({ ...taskScope, signal: "SIGKILL" }).success).toBe(false);
-});
+test("host, bash, and task contracts enforce action-specific arguments and wait caps", () => {
+  const host = hostContracts.host.input;
+  expect(host.parse({})).toEqual({ action: "list", reread_profile: false });
+  expect(host.parse({ action: "list", reread_profile: true })).toEqual({ action: "list", reread_profile: true });
+  expect(host.safeParse({ action: "list", target: "dev" }).success).toBe(false);
+  expect(host.parse({ action: "connect", target: "dev" })).toEqual({ action: "connect", target: "dev", reread_profile: false });
+  expect(host.safeParse({ action: "connect", target: "::1", timeout_seconds: 1.5 }).success).toBe(true);
+  expect(host.safeParse({ action: "connect", target: "conn_1234abcd" }).success).toBe(false);
+  expect(host.safeParse({ action: "connect" }).success).toBe(false);
+  expect(host.parse({ action: "close", target: "conn_1234abcd" })).toEqual({ action: "close", target: "conn_1234abcd", reread_profile: false });
+  expect(host.parse({ action: "close", target: "dev" })).toEqual({ action: "close", target: "dev", reread_profile: false });
+  expect(host.safeParse({ action: "close" }).success).toBe(false);
+  expect(host.safeParse({ action: "close", target: "dev", user: "root" }).success).toBe(false);
 
-test("connection inputs reject host overrides on follow-up calls and invalid combinations", () => {
-  const contracts = connectionContracts;
-  expect(contracts.ssh_discover.input.parse({})).toEqual({});
-  for (const args of [{ query: "dev" }, { limit: 1 }, { cursor: "unused" }]) {
-    expect(contracts.ssh_discover.input.safeParse(args).success).toBe(false);
+  const bash = commandContracts.bash.input;
+  expect(bash.parse({ target: "dev", command: "make test" })).toEqual({
+    target: "dev", command: "make test", run_in_background: false, wait_seconds: 120,
+  });
+  for (const option of [{ timeout_seconds: 600 }, { wait_ms: 0 }, { env: { CI: "1" } }, { wait_seconds: -1 }]) {
+    expect(bash.safeParse({ target: "dev", command: "true", ...option }).success).toBe(false);
   }
-  expect(contracts.ssh_connect.input.parse({ host: "dev" }).timeout_seconds).toBe(60);
-  expect(contracts.ssh_connect.input.safeParse({ host: "::1" }).success).toBe(true);
-  expect(contracts.ssh_sessions.input.parse({})).toEqual({});
-  for (const args of [{ connection_id: "1234abcd" }, { check_alive: true }, { limit: 1 }, { cursor: "unused" }]) {
-    expect(contracts.ssh_sessions.input.safeParse(args).success).toBe(false);
-  }
-  expect(contracts.ssh_close.input.parse({ connection_id: "1234abcd" })).toEqual({ connection_id: "1234abcd" });
-  expect(contracts.ssh_close.input.safeParse({}).success).toBe(false);
-  for (const options of [{ host: "other" }, { on_busy: "cancel" }, { on_busy: "error" }, { timeout_seconds: 10 }]) {
-    expect(contracts.ssh_close.input.safeParse({ connection_id: "1234abcd", ...options }).success).toBe(false);
-  }
-});
 
-test("timed waits accept fractional seconds and enforce distinct caps", () => {
-  const cases = [
-    { schema: commandContracts.ssh_bash.input, max: 600, args: { connection_id: "1234abcd", command: "true" } },
-    { schema: toolContracts.ssh_upload.input, max: 600, args: { connection_id: "1234abcd", localPath: "/tmp/in", remotePath: "in" } },
-    { schema: toolContracts.ssh_download.input, max: 600, args: { connection_id: "1234abcd", localPath: "/tmp/out", remotePath: "out" } },
-    { schema: commandContracts.ssh_task_output.input, max: 300, args: { task_id: "task_abcd1234" } },
+  const task = commandContracts.task.input;
+  expect(task.parse({ action: "output", task_id: "task_abcd1234" })).toEqual({ action: "output", task_id: "task_abcd1234" });
+  expect(task.parse({ action: "output", task_id: "task_abcd1234", wait_seconds: -1 })).toEqual({
+    action: "output", task_id: "task_abcd1234", wait_seconds: -1,
+  });
+  expect(task.safeParse({ action: "output", task_id: "task_abcd1234", target: "dev" }).success).toBe(false);
+  expect(task.safeParse({ action: "stop", task_id: "task_abcd1234" }).success).toBe(true);
+  expect(task.safeParse({ action: "stop", task_id: "task_abcd1234", wait_seconds: 10 }).success).toBe(false);
+  expect(task.safeParse({ action: "list" }).success).toBe(true);
+  expect(task.safeParse({ action: "list", target: "dev" }).success).toBe(true);
+  expect(task.safeParse({ action: "list", task_id: "task_abcd1234" }).success).toBe(false);
+  for (const task_id of ["abcd1234", "conn_1234abcd", "task_ABCD1234"]) {
+    expect(task.safeParse({ action: "stop", task_id }).success).toBe(false);
+  }
+
+  const waitCases = [
+    { schema: bash, max: 600, args: { target: "dev", command: "true" } },
+    { schema: toolContracts.transfer.input, max: 600, args: { target: "dev", direction: "upload", local_path: "/tmp/in", remote_path: "in" } },
+    { schema: task, max: 300, args: { action: "output", task_id: "task_abcd1234" } },
   ];
-  for (const { schema, args, max } of cases) {
+  for (const { schema, args, max } of waitCases) {
     for (const wait_seconds of [0, 0.5, 120, max - 0.5, max]) {
       expect(schema.safeParse({ ...args, wait_seconds }).success).toBe(true);
     }
     for (const wait_seconds of [-2, -1.1, -0.1, max + 0.1, Infinity, NaN]) {
       expect(schema.safeParse({ ...args, wait_seconds }).success).toBe(false);
     }
-    expect(schema.safeParse({ ...args, wait_ms: 1000 }).success).toBe(false);
   }
-  const transfer = { connection_id: "1234abcd", localPath: "/tmp/in", remotePath: "in" };
-  for (const schema of [toolContracts.ssh_upload.input, toolContracts.ssh_download.input]) {
-    expect(schema.parse(transfer).wait_seconds).toBe(120);
-    expect(schema.safeParse({ ...transfer, wait_seconds: -1 }).success).toBe(false);
-    expect(schema.safeParse({ ...transfer, run_in_background: true }).success).toBe(false);
-  }
-  expect(connectionContracts.ssh_connect.input.safeParse({ host: "dev", timeout_seconds: 1.5 }).success).toBe(true);
-  expect(connectionContracts.ssh_connect.input.safeParse({ host: "dev", timeout_ms: 60000 }).success).toBe(false);
 });

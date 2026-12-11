@@ -54,24 +54,6 @@ class WorkspaceTests(unittest.TestCase):
         """Create metadata plus a distinct body so discovery cannot accidentally preload it."""
         return self.write(path, "---\nname: %s\ndescription: Example skill\n---\n%s" % (name, body))
 
-    def test_local_profile_reads_personal_guidance_and_metadata_without_inspecting_a_project(self):
-        profile = self.home / ".neverssh"
-        self.write(profile / "AGENTS.md", "Local rule\n")
-        self.skill(profile / "skills/review/SKILL.md", "review", "lazy skill body")
-        self.write(profile / "nested/AGENTS.md", "Unrelated project rule")
-        with patch.dict(os.environ, {"HOME": str(self.home)}), \
-                patch.object(workspace, "workspace_context") as inspect, \
-                patch.object(workspace, "git_details") as git, patch.object(workspace, "project_files") as entries:
-            result = self.invoke("local_profile")
-        self.assertEqual(set(result), {"instructions", "skill_files", "warnings"})
-        self.assertEqual(result["instructions"], "Local rule\n")
-        self.assertEqual(len(result["skill_files"]), 1)
-        self.assertIn("name: review", result["skill_files"][0]["content"])
-        self.assertNotIn("lazy skill body", result["skill_files"][0]["content"])
-        inspect.assert_not_called()
-        git.assert_not_called()
-        entries.assert_not_called()
-
     def test_conditional_read_checks_additions_removals_and_aliases_before_opening_the_target(self):
         self.write("root.txt", "root value")
         self.write("side/value", "side value")

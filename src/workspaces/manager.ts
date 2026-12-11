@@ -1,11 +1,11 @@
-/** Bind project context to explicit remote handles without changing the client's local workspace. */
+/** Bind project context to explicit workspace handles without changing the client's local workspace. */
 import { posix } from "node:path";
 import { checkAbort, ToolError } from "../errors";
 import { ShortIds } from "../ids";
 import type { SshTransport } from "../ssh/transport";
 import { type WaitBudget, WaitQueue } from "../ssh/wait-queue";
 import { retryInspection, WorkspaceRules, type RuleSnapshot } from "./rules";
-import type { InstructionDelta, InstructionReview, PreparedScope, SkillRead, SkillSummary, WorkspaceContext, WorkspaceRead, WorkspaceScope } from "./types";
+import type { InstructionDelta, InstructionReview, PreparedScope, SkillRead, SkillSummary, WorkspaceContext, WorkspaceRead } from "./types";
 import { readCatalogSkill, skillCatalog } from "./skills";
 import { absolutePath, remoteContextSchema, within, type RemoteContext } from "./wire";
 
@@ -13,7 +13,12 @@ const MAX_WORKSPACES = 128;
 const MAX_RULE_HINTS = 4;
 // A hint costs a 64-character digest plus JSON overhead. Short rules travel inline.
 const MIN_RULE_HINT_CHARS = 128;
-type WorkspaceTransport = Pick<SshTransport, "run" | "cwd" | "isReady"> & {
+
+export function isWorkspaceHandle(value: string): boolean {
+  return /^ws_[a-f0-9]{8}$/.test(value);
+}
+
+type WorkspaceTransport = Pick<SshTransport, "run" | "cwd" | "isReady" | "resolveConnection"> & {
   get(id: string): { waitBudget: WaitBudget; link: { execution: "local" | "remote" } };
 };
 type Workspace = {
@@ -24,12 +29,11 @@ type PendingDelivery = {
   workspace: Workspace; snapshot: RuleSnapshot; shownBefore: number; catalogOrder?: number; readCondition?: string | undefined;
 };
 type ContextDetails = Omit<WorkspaceContext, "workspace_id" | "connection_id" | "execution">;
-type OperationScope = { connection_id: string; workspace_id?: undefined } | { connection_id?: undefined; workspace_id: string };
 
 /** Validate remote context and parse skill metadata without changing delivery history. */
 function contextDetails(remote: RemoteContext, root: string, catalog: boolean, known?: ReadonlyMap<string, string>): ContextDetails {
   if (remote.root !== root || [...remote.paths, ...remote.rule_scope_leaves].some((path) => !within(root, path))) {
-    throw new ToolError("WORKSPACE_PATH_CHANGED", "Workspace paths changed; reopen the project with ssh_workspace_open before continuing");
+    throw new ToolError("WORKSPACE_PATH_CHANGED", "Workspace paths changed; reopen the project with workspace_open before continuing");
   }
   const { skill_files, rule_scope_leaves, read_condition: _condition, instructions: received, ...details } = remote;
   const inspected = new Set<string>();
@@ -66,22 +70,29 @@ export class WorkspaceManager {
   /** Reject retired connections without assuming their transport records still exist. */
   private assertReady(connectionId: string): void {
     if (!this.ssh.isReady(connectionId)) {
-      throw new ToolError("CONNECTION_LOST", "Reconnect and reopen the project with ssh_workspace_open");
+      throw new ToolError("CONNECTION_LOST", "Reconnect and reopen the project with workspace_open");
     }
   }
 
   private get(id: string): Workspace {
     const workspace = this.workspaces.get(id);
-    if (!workspace) throw new ToolError("WORKSPACE_NOT_FOUND", "Open the project with ssh_workspace_open");
+    if (!workspace) throw new ToolError("WORKSPACE_NOT_FOUND", "Open the project with workspace_open");
     this.assertReady(workspace.connectionId);
     return workspace;
   }
 
+  /** Return the owning connection ID for a workspace handle (used by task filtering). */
+  connectionFor(id: string): string {
+    const workspace = this.workspaces.get(id);
+    if (!workspace) throw new ToolError("WORKSPACE_NOT_FOUND", "Open the project with workspace_open");
+    return workspace.connectionId;
+  }
+
   /** Refresh the catalog without forgetting displayed rules. Recovery starts a fresh display history. */
-  async open(connectionId: string, path: string, skillDirectories: string[],
+  async open(target: string, path: string, skillDirectories: string[],
     { signal, rereadRules = false }: { signal?: AbortSignal; rereadRules?: boolean } = {}): Promise<WorkspaceContext> {
     checkAbort(signal);
-    this.ssh.get(connectionId);
+    const connectionId = await this.ssh.resolveConnection(target, signal);
     const requestOrder = ++this.inspectionOrder;
     return this.inspect(connectionId, false, signal, () =>
       this.openWorkspace(connectionId, path, skillDirectories, rereadRules, requestOrder, signal));
@@ -123,15 +134,14 @@ export class WorkspaceManager {
     }
   }
 
-  /** Resolve a file or Bash cwd against the same rule history. Retry one superseded remote inspection. */
-  async prepare(scope: WorkspaceScope, path: string, signal?: AbortSignal, read?: WorkspaceRead): Promise<PreparedScope> {
-    this.validateScope(scope);
+  /** Resolve a workspace or host target; retry one superseded remote rule inspection. */
+  async prepare(target: string, path: string, signal?: AbortSignal, read?: WorkspaceRead): Promise<PreparedScope> {
     checkAbort(signal);
-    if (scope.connection_id !== undefined) {
-      this.ssh.get(scope.connection_id);
-      return { connectionId: scope.connection_id, path };
+    if (!isWorkspaceHandle(target)) {
+      const connectionId = await this.ssh.resolveConnection(target, signal);
+      return { connectionId, path };
     }
-    const workspace = this.get(scope.workspace_id);
+    const workspace = this.get(target);
     const rules = workspace.rules;
     const shownBefore = rules.shownThrough;
     const condition = read && rules.readCondition;
@@ -205,10 +215,9 @@ export class WorkspaceManager {
   }
 
   /** Resolve cwd without changing other calls' defaults; the remote inspection checks symlinks. */
-  path(scope: WorkspaceScope, path: string, cwd?: string): string {
-    this.validateScope(scope);
-    if (scope.workspace_id === undefined) return path;
-    const workspace = this.get(scope.workspace_id);
+  path(target: string, path: string, cwd?: string): string {
+    if (!isWorkspaceHandle(target)) return path;
+    const workspace = this.get(target);
     const home = this.ssh.cwd(workspace.connectionId);
     const expand = (value: string) => value === "~" ? home : value.startsWith("~/") ? posix.join(home, value.slice(2)) : value;
     return posix.resolve(workspace.root, expand(cwd ?? "."), expand(path));
@@ -233,16 +242,10 @@ export class WorkspaceManager {
     }
   }
 
-  /** Read one catalogued skill or a contained resource; content never grants tool permissions. */
+  /** Read one catalogued project skill or a contained resource; content never grants tool permissions. */
   async skill(id: string, selected: string, resource: string, signal?: AbortSignal): Promise<SkillRead> {
     checkAbort(signal);
     return readCatalogSkill(this.ssh, this.get(id), selected, resource, signal);
-  }
-
-  private validateScope(scope: WorkspaceScope): asserts scope is OperationScope {
-    if ((scope.connection_id !== undefined) === (scope.workspace_id !== undefined)) {
-      throw new ToolError("INVALID_SCOPE", "Provide exactly one of connection_id or workspace_id");
-    }
   }
 
   private currentDelivery(context: WorkspaceContext): PendingDelivery | undefined {

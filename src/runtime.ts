@@ -1,6 +1,7 @@
 /** Own the connections, tasks, workspaces, profile, and revision state shared by one client process. */
 import type { Config } from "./config";
 import { Discovery } from "./ssh/discovery";
+import { AdapterDiscovery } from "./ssh/adapter-discovery";
 import { FileRevisions } from "./files/revisions";
 import { SshTransport } from "./ssh/transport";
 import { TaskManager } from "./tasks/manager";
@@ -22,11 +23,12 @@ export class Runtime {
   private readonly closingConnections = new Map<string, Promise<RemoteResult>>();
 
   constructor(readonly config: Config) {
-    this.ssh = new SshTransport(config);
+    const adapters = new AdapterDiscovery();
+    this.ssh = new SshTransport(config, adapters);
     const taskIds = new ShortIds();
     this.tasks = new TaskManager(this.ssh, taskIds);
     this.transfers = new TransferTaskManager(this.ssh, this.files, taskIds);
-    this.discovery = new Discovery(config);
+    this.discovery = new Discovery(config, adapters);
     this.workspaces = new WorkspaceManager(this.ssh);
     this.profile = new PersonalProfile(config);
   }

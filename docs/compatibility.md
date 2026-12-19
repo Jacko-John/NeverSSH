@@ -2,6 +2,12 @@
 
 NeverSSH 不安装远端服务。远端 Python 源码由本地包提供，首次连接写入内容寻址的构建缓存，后续连接复用。
 
+## 1.1.0 客户端升级
+
+现有 SSH 别名和 9 个 MCP 工具继续可用。新增的外部进程适配器使用独立的地址前缀。使用 [Inspire](../adapters/inspire/README.md) 时，在原有 MCP 参数后追加 `--inspire` 和账号别名。进程目标暂不支持 `transfer`，SSH 和本机的文件传输功能保持不变。
+
+新版默认为普通 SSH 和 Inspire 连接读取环境变量和桌面代理设置。已有的 SSH 跳板、代理命令和绕过规则继续生效。若要让发布包下载也自动检测桌面代理，请[更新启动器](../README.md#快速开始)。详细配置见[代理说明](../skills/neverssh/references/installation.md#system-proxies)。
+
 ## 1.0.0 破坏性重构
 
 v1.0.0 将全部 15 个 `ssh_*` 工具重构为 9 个中性命名的工具（`host`、`workspace_open`、`skill_read`、`bash`、`task`、`read_file`、`write_file`、`edit_file`、`transfer`），详情与设计动机见[架构设计](design.md)。主要变更：
@@ -77,7 +83,7 @@ skill 默认只从工作区根目录的 `.agents/skills`、`.claude/skills` 发�
 
 | 维度 | 当前值 | 兼容规则 |
 | --- | --- | --- |
-| MCP 服务版本 | `1.0.1` | `1.0` 起按 semver 升 major |
+| MCP 服务版本 | `1.1.0` | `1.0` 起按 semver 升 major |
 | worker 协议 | `4` | JSON 行支持条件读取、文本分片和按需命令预览。协议不匹配时返回 `PROTOCOL_INCOMPATIBLE` |
 | 构建 ID | 源码内容哈希 | 本地与远端必须完全一致；不匹配返回 `BUILD_MISMATCH` |
 | 最低 Python | `3.8` | 在加载任何源码前检查；过旧返回 `RUNTIME_UNSUPPORTED` |

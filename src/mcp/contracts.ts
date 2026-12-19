@@ -19,7 +19,7 @@ const hostOrConnectionTarget = hostField.refine(
 );
 
 function targetField(local: boolean) {
-  const hostExamples = local ? 'OpenSSH host name or "local"' : "OpenSSH host name";
+  const hostExamples = local ? 'host alias or "local"' : "host alias or name";
   return hostField.refine(
     (value) =>
       !/^task_[a-fA-F0-9]{8}$/.test(value) &&
@@ -32,7 +32,7 @@ function targetField(local: boolean) {
 const waitSecondsDescription = "Seconds to wait in foreground; 0 or expiry continues in background and returns task_id.";
 
 function buildHostContracts({ local = false, profile = false }: ContractOptions = {}) {
-  const connectTargets = local ? 'OpenSSH host/IP or "local"' : "OpenSSH host or IP";
+  const connectTargets = local ? 'host alias/IP or "local"' : "host alias, name or IP";
   const rereadDescription = profile
     ? 'Re-deliver personal rules and skills ("list" only).'
     : '"list" only (keep false).';
@@ -93,8 +93,8 @@ function buildCommandContracts({ local = false }: ContractOptions = {}) {
 
 function buildWorkspaceContracts({ local = false, profile = false }: ContractOptions = {}) {
   const openTargetDescription = local
-    ? 'OpenSSH host name, "local", or conn_... (never user@host or ws_...).'
-    : "OpenSSH host name or conn_... (never user@host or ws_...).";
+    ? 'Host alias, "local", or conn_... (never user@host or ws_...).'
+    : "Host alias, name or conn_... (never user@host or ws_...).";
   const rereadRulesDescription = profile
     ? "Re-deliver root AGENTS.md and personal rules, and reset rule history."
     : "Re-deliver root AGENTS.md and reset rule history.";

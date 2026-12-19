@@ -140,9 +140,51 @@ When `profile` is enabled (`true` or configured as an object):
 - `local` uses the exact same Python worker protocol as remote SSH hosts, guaranteeing identical file, revision, workspace, and Bash process-group behavior without maintaining a duplicate execution engine.
 - Worker startup (`src/ssh/local.ts`) prefers a local `python3` (>= 3.8) directly and falls back to `uv run --no-project --no-config --offline --no-python-downloads --python >=3.8 python` when system `python3` is missing or too old.
 - `transfer` on `local` stages directly into the destination directory with a single pass of streaming + SHA-256 verification instead of copying twice through `/tmp`, while preserving `localTransferRoots`, `overwrite`, `expected_sha256`, and atomic commit locks.
-- Worker protocol operations (`src/remote/worker.py`, `src/remote/workspace.py`) are 100% identical between `local` and SSH connections; no `local`-only worker RPCs exist.
+- Worker protocol operations (`src/remote/worker.py`, `src/remote/workspace.py`) are identical across all three transports.
+
+### 4.5 External process transport
+
+The optional `targets` object maps aliases to `{ "type": "process", "command": "...", "args": [...] }`. Treat this configuration like executable code. NeverSSH starts the configured command under the MCP host account, with inherited environment and the account's home as working directory. Paths with a slash resolve from the config directory and support `~/`. Bare names use PATH. Arguments default to an empty array and pass literally without shell parsing, interpolation or extra positional arguments.
+
+By default the configuration key `gpu` yields the fixed address `process/gpu`. The slash is outside the SSH host grammar, so a bare name such as `gpu` keeps its original SSH routing even before discovery or when matched by a wildcard. Listing fixed targets never launches them. An unknown address containing a slash fails without consulting SSH.
+
+Process aliases are normalized to lowercase. Case collisions, `local` and handle-shaped keys are invalid. Host-only access rules match the full address, e.g. `process/gpu` or `process/*`. SSH user and port rules do not match it. An adapter owns authorization for the final destination.
+
+1. NeverSSH sets `NEVERSSH_WORKER_BOOTSTRAP` to the Python code for the current build. Start the destination's isolated, unbuffered Python interpreter with `-I -B -u -c` and this **single argument**. Keep credentials on the client. Use a dedicated session.
+2. Forward stdin to the worker and worker stdout to stdout as ordered UTF-8 JSON lines. Preserve record boundaries across arbitrary chunks. Disable terminal echo and translations, strip startup prompts and send only sanitized diagnostics to stderr. The existing client drives bootstrap, cache repair, protocol negotiation and multiplexing.
+3. On shutdown, deliver the worker's final acknowledgement and exit promptly. Clean up the session on EOF, cancellation and transport loss. Do not reconnect or replay messages in the adapter. An unexpected loss requires explicit reconnect after publication.
+
+Process targets use remote file and workspace semantics. `transfer` requires a separate data path and is unsupported for this transport.
+
+#### Bundled Inspire provider
+
+`--inspire ACCOUNT` creates one in-memory discovery provider. An existing `targets.inspire` conflicts explicitly. The [adapter](../adapters/inspire/README.md) lives in its own source tree. The build embeds a compressed Python application in the JS bundle. The CLI runs it from a private temporary directory with the interpreter of the installed Inspire CLI, preserving the virtual environment and the account's existing login. The SDK stays on the MCP host. Other providers retain the same process contract.
+
+#### Optional discovery protocol
+
+Set `"discover": true` on a process target to expose a collection at `<alias>/<name>`. The configuration key supplies the namespace, e.g. `inspire/h100`. The prefix `process/` is reserved for fixed targets. A host list or a hostless `doctor` runs each opted-in program with the configured arguments, `NEVERSSH_DISCOVER=1`, closed stdin and no `NEVERSSH_TARGET` or `NEVERSSH_WORKER_BOOTSTRAP`. Query the inventory without starting workers, modifying resources or prompting for login. Print one UTF-8 JSON document to stdout and exit with status zero.
+
+```json
+{
+  "hosts": [
+    { "id": "machine-78", "name": "build-01", "label": "Workspace A / build", "ref": "resource-123" }
+  ],
+  "incomplete": false
+}
+```
+
+- Use a stable ID of 1–128 ASCII letters, digits, underscores, dots or hyphens, starting with a letter, digit or underscore. IDs are unique ignoring case. NeverSSH keys worker reuse and lost connections by provider and ID.
+- The optional `name` supplies the short public name (up to 96 characters, Unicode letters and numbers, underscores, dots or hyphens, starting with a letter, digit or underscore). It defaults to the ID. Names are lowercased within each provider. All colliding names receive a deterministic four-hex suffix that grows if needed to avoid other addresses, including real names. An unsuffixed ambiguous name fails with `AMBIGUOUS_TARGET`.
+- Optional `label` is single-line display text (up to 256 characters). Optional `ref` is an opaque string (up to 4096 characters) used only by the adapter. Keep credentials out of all fields. The host list and doctor expose only the address and label. Unknown fields, invalid entries and duplicate IDs invalidate the inventory.
+- Return `{"hosts":[]}` for an empty inventory. Set `incomplete` to true if only some resources could be listed. Failures produce warnings alongside other providers and SSH. NeverSSH discards discovery stderr and malformed output. Each scan has a 15-second deadline and a 2 MiB stdout limit. Up to eight adapters may advertise a total of 4096 hosts.
+- On a cold connection NeverSSH applies host access rules to the full address, refreshes only the requested provider and requires a matching entry. The worker invocation receives `NEVERSSH_TARGET` containing the entry's `ref` or, if omitted, its original `id`, plus the usual bootstrap. There is no discovery flag during worker startup. Neither the caller nor the inventory controls the executable or argv. Recheck the selected resource's identity, authorization and readiness before opening its terminal.
+- Overlapping requests share an in-flight scan. Only the name-to-ID mapping is retained in memory. A change of identity between listing and cold connection raises `TARGET_CHANGED` until the client refreshes the list. Names may be reused after refresh or in a new session. Refreshing the list never closes or rebinds a connection. Existing or lost connections remain visible by handle even after the address leaves the inventory.
 
 ---
+
+### 4.6 System proxy routing
+
+The launcher resolves download proxies before a bundle is available. The runtime separately supplies proxy settings to the built-in adapter and resolves SSH routes after OpenSSH expands aliases. Active OpenSSH routes win. Otherwise the master uses a constant ProxyCommand that invokes the same bundle for HTTP CONNECT or SOCKS5, passing routing data through the child environment. Worker and SFTP clients reuse the master and fail closed if its socket disappears. See [proxy precedence and bypasses](../skills/neverssh/references/installation.md#system-proxies).
 
 ## 5. Context Budget Principles
 
@@ -160,7 +202,8 @@ When modifying tools, schemas, formatters, or skills, follow these rules:
 | --- | --- |
 | `src/index.ts`, `src/runtime.ts`, `src/config.ts` | CLI parsing (`--local`, `--profile`, `--standalone`, `--no-destructive-hints`), `~/.neverssh/config.json` loading, shared runtime state |
 | `src/mcp/contracts.ts`, `src/mcp/server.ts`, `src/mcp/operation-text.ts`, `src/mcp/read-result.ts` | All 9 tool schemas, target resolution, rule/profile gating, and readable MCP formatting |
-| `src/ssh/transport.ts`, `src/ssh/local.ts`, `src/ssh/openssh.ts`, `src/ssh/discovery.ts`, `src/ssh/worker-client.ts` | SSH & local worker lifecycle, lazy connect, lost-host tracking, OpenSSH args, and multiplexed worker I/O |
+| `src/ssh/transport.ts`, `src/ssh/local.ts`, `src/ssh/openssh.ts`, `src/ssh/process.ts`, `src/ssh/worker-client.ts` | Worker lifecycle, lazy connect, lost-host tracking, OpenSSH args, process groups and multiplexed worker I/O |
+| `src/ssh/targets.ts`, `src/ssh/discovery.ts`, `src/ssh/adapter-discovery.ts` | Address resolution, host inventories, shared scans and live adapter membership checks |
 | `src/workspaces/manager.ts`, `src/workspaces/rules.ts`, `src/workspaces/skills.ts`, `src/workspaces/profile.ts`, `src/workspaces/directory.ts`, `src/workspaces/text.ts` | Project workspaces, server-side rule display history, shared skill catalog/reading, host-level personal profile, bounded directory scanning, and context rendering |
 | `src/tasks/manager.ts`, `src/tasks/text.ts`, `src/tasks/file-view.ts`, `src/tasks/simple-command.ts`, `src/tasks/preview.ts` | Bash task lifecycle, bounded previews, single-file Bash view recognition, and task formatting |
 | `src/files/revisions.ts`, `src/files/transfers.ts`, `src/files/transfer-tasks.ts`, `src/files/staging.ts`, `src/files/transfer-io.ts` | File revision tracking, SFTP and single-stage local transfers, and background transfer tasks |

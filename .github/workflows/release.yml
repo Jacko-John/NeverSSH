@@ -27,7 +27,16 @@ jobs:
       - run: bun run build
       - run: cp dist/index.js neverssh.js
       - run: node neverssh.js --version && node neverssh.js --help >/dev/null
+      - name: Test the embedded Inspire adapter
+        env:
+          NEVERSSH_TEST_ENTRYPOINT: dist/index.js
+          PYTHONPATH: ${{ github.workspace }}/adapters/inspire/src
+        run: |
+          uv run --isolated --no-project --python '>=3.11' \
+            --with inspire-skill --with terminado \
+            python -B -m unittest discover -s adapters/inspire/tests -v
       - name: Publish release assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -36,9 +45,9 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --draft --latest=false --verify-tag \
               --title "$TITLE" --generate-notes
           fi
+          assets=(neverssh.js bin/neverssh neverssh.config.example.json)
           for attempt in 1 2 3; do
-            if gh release upload "$GITHUB_REF_NAME" \
-                neverssh.js bin/neverssh neverssh.config.example.json --clobber; then
+            if gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -49,8 +58,9 @@ jobs:
           done
 
           # Publish only after GitHub confirms every required asset finished uploading.
-          if [ "$(gh release view "$GITHUB_REF_NAME" --json assets --jq \
-              '[.assets[] | select(.state == "uploaded") | .name] | (index("neverssh.js") != null and index("neverssh") != null and index("neverssh.config.example.json") != null)')" != true ]; then
+          if ! gh release view "$GITHUB_REF_NAME" --json assets | jq -e --args \
+              '($ARGS.positional - [.assets[] | select(.state == "uploaded") | .name]) == []' \
+              "${assets[@]##*/}"; then
             echo "Release assets are incomplete; release was not published by this run" >&2
             exit 1
           fi

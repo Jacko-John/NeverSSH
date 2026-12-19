@@ -4,18 +4,17 @@ Read this when NeverSSH tools (`host`, `workspace_open`, `bash`, `read_file`, et
 
 ## Prerequisites
 
-Local machine: macOS or Linux, Node.js 22+ or Bun 1.3+, and an OpenSSH client with `ssh` and `sftp`. The release launcher also needs `curl`. (Building or running directly from a source checkout uses Bun.)
+On macOS or Linux, use the release launcher with `curl` and Node.js 22+ or Bun 1.3+. Only the optional [Inspire integration](#inspire-notebooks) needs an Inspire CLI environment with Python 3.11+ on the MCP host.
 
-Remote host: Linux, Python 3.8+, Bash, and a writable home directory. SFTP transfers also require the remote SFTP subsystem. If it is disabled, `transfer` fails; there is no alternative transport.
+Linux targets need Python 3.8+, Bash and a writable home directory. Inspire uses a Jupyter terminal with `stty` and can run the worker directly with `python3`.
 
-Authentication must already work non-interactively, and the host key must already be verified and recorded. NeverSSH runs SSH with `BatchMode=yes` and `StrictHostKeyChecking=yes`; it does not accept passwords or keys through tool arguments.
+### SSH hosts only
 
-Check the local side:
+For OpenSSH targets, verify the host key and set up non-interactive authentication first. NeverSSH uses `BatchMode=yes` and `StrictHostKeyChecking=yes`. Keep passwords and keys out of tool arguments. SSH transfers also need local `sftp` and a remote SFTP subsystem. Replace `dev-server` with an existing SSH alias.
 
 ```sh
-node --version   # >= 22 (or: bun --version >= 1.3)
 ssh -V
-ssh -o BatchMode=yes <host> true
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes dev-server true
 ```
 
 If the last command prompts or fails, fix SSH authentication before configuring the MCP server.
@@ -26,6 +25,7 @@ If the last command prompts or fails, fix SSH authentication before configuring 
 mkdir -p ~/.local/bin
 curl -fsSL https://github.com/Jacko-John/NeverSSH/releases/latest/download/neverssh -o ~/.local/bin/neverssh
 chmod +x ~/.local/bin/neverssh
+~/.local/bin/neverssh --help
 ```
 
 The launcher downloads the release asset `neverssh.js` into `${XDG_CACHE_HOME:-$HOME/.cache}/neverssh/<tag>/`. It caches v1.0.0 and later as `neverssh.mjs` and prefers Node.js 22+, with Bun 1.3+ as a fallback. A previously cached v1 `.js` bundle can be reused offline. Cached 0.x releases keep the name `neverssh.js` and run with Bun.
@@ -94,9 +94,11 @@ Add the server to `~/.pi/agent/mcp.json` (or `.pi/mcp.json` in a trusted project
 
 Omit `args` when using the default configuration. Use an absolute path in `command` because MCP clients spawn the executable directly. Set the client's tool-call and idle timeouts to two hours using its own settings and units.
 
-GUI clients do not inherit a terminal environment. Make sure the client can find `ssh`, `node` (>= 22) or `bun`, and the user's SSH agent through `SSH_AUTH_SOCK`. If neither runtime is on the GUI `PATH`, register an absolute path to `node` with a built `dist/index.js` or use the source form below with an absolute Bun path.
+GUI clients may have a different PATH. Make sure the launcher can find `node` (>= 22) or `bun`. SSH targets also need `ssh` and access to the user's SSH agent when applicable. If the runtime is unavailable on the GUI PATH, configure the client with an absolute path to Node.js and pass the downloaded release bundle saved as `neverssh.mjs` in `args`.
 
-### From a source checkout
+### From a source checkout (development only)
+
+Source development requires Bun. For an existing release, use the launcher above.
 
 ```sh
 git clone https://github.com/Jacko-John/NeverSSH.git
@@ -149,6 +151,55 @@ Most users need no configuration file. When present, NeverSSH automatically read
 - `destructiveHints` (CLI `--no-destructive-hints`, default `true`): set `false` for clients that prompt on every destructive tool hint.
 - `allow` and `deny`: host access rules (`deny` wins; omitting `allow` opens all targets; `allow: []` closes everything). Each entry can be a host pattern string (`"prod-*"`, `"local"`) or an object `{ "host": "...", "user": "...", "port": 2222 }`. `host` matching is case-insensitive and `user` matching is case-sensitive; both accept `*` and `?`.
 
+### Inspire Notebooks
+
+The release includes the adapter. Check that `~/.local/bin/neverssh --help` shows `--inspire`. If the launcher used an older cached bundle, let it refresh and start it again.
+
+Use the existing [Inspire CLI](https://pypi.org/project/inspire-skill/) installation with Python 3.11+ on the MCP host. Only if the CLI is missing, install `inspire-skill` in a Python virtual environment with `python -m pip install inspire-skill` or use `uv tool install inspire-skill`. Reuse existing OAuth authorization. When needed, run `inspire login --account sii` with the desired account alias and have the user complete browser authorization.
+
+Append `--inspire` and the account alias to the existing server arguments, then reload the client. For example, in Codex, add this line under `[mcp_servers.neverssh]` if it has no arguments.
+
+```toml
+args = ["--inspire", "sii"]
+```
+
+Keep other arguments and SSH settings. The CLI option registers the provider in memory only. No extra configuration file is required. If `targets.inspire` already exists, remove or rename only that entry before enabling the built-in provider. Keep any existing `allow` entries and add `"inspire/*"` as needed.
+
+- The server looks for `inspire` on PATH and in `~/.local/bin`. For GUI clients, wrapper scripts and multiple installations, use `--inspire-python /absolute/path/to/venv/bin/python` pointing to a local interpreter with the SDK. NeverSSH does not install packages into it. If `inspire login` is unavailable, select or upgrade to an OAuth-capable CLI.
+- `host({})` lists the account's own running Notebooks across accessible workspaces alongside SSH hosts. To narrow the scope, append `--inspire-workspace` and one workspace name. Listing opens no terminals. Check warnings for unavailable or incomplete inventories.
+- Standalone diagnostics need the same flags. Use the first command to list hosts, then substitute a listed address in the second command to test one connection.
+
+```sh
+~/.local/bin/neverssh --inspire sii doctor
+~/.local/bin/neverssh --inspire sii doctor inspire/h100
+```
+
+The Notebook needs Bash, stty, Python 3.8+ as `python3` and a writable HOME. JupyterTerminal carries the normal Worker protocol on CPU and GPU Notebooks, including restricted GPUs. Workspace, Bash and file editing work. Binary `transfer` is unsupported.
+
+### System proxies
+
+The launcher uses curl for release lookup and downloads. NeverSSH also detects proxies for Inspire API calls, terminal WebSockets and ordinary SSH. Set environment variables on the MCP host, including in the client environment for GUI launches. Both uppercase and lowercase are supported, with lowercase taking precedence.
+
+- Explicit OpenSSH [`ProxyJump` and `ProxyCommand` routes](https://man.openbsd.org/ssh_config#ProxyCommand) and the SDK's explicit Inspire settings take priority over automatic proxying.
+- For HTTPS, automatic selection tries `HTTPS_PROXY`, `ALL_PROXY`, then `HTTP_PROXY`. SSH tries `ALL_PROXY`, `HTTPS_PROXY`, then `HTTP_PROXY`. With no environment proxy, NeverSSH reads the manual macOS system proxy or GNOME settings on Linux. SSH prefers a desktop SOCKS5 proxy, then HTTP CONNECT. SFTP reuses the master connection.
+- Set `NO_PROXY` for bypasses, for example `localhost,.example.org,10.0.0.0/8`. SSH matches the effective HostName, including IP subnets and port-specific rules. System exceptions are combined with environment bypasses. `NO_PROXY=*` disables automatic proxying. Explicit per-host or SDK routes remain in effect.
+- Use HTTP(S) or SOCKS5 proxy URLs. PAC scripts and WPAD are not evaluated. For other desktops, provide proxy URLs through the environment. A failed proxy connection does not trigger direct retry. Keep proxy credentials out of MCP arguments and logs.
+- Update the launcher script itself when upgrading from a version without desktop proxy discovery. The initial manual curl download uses the shell's [proxy settings](https://everything.curl.dev/usingcurl/proxies/env.html).
+
+### External process targets
+
+Keep third-party adapters under `targets` in `~/.neverssh/config.json`. Only configure trusted programs. Commands run as the MCP host account. Paths containing a slash resolve relative to the configuration file or from `~/`. Bare names use PATH. Access rules match the full address without user or port.
+
+```json
+{
+  "targets": {
+    "lab": { "type": "process", "command": "/opt/tools/lab-adapter", "discover": true }
+  }
+}
+```
+
+This example exposes `lab/<name>` from the adapter's inventory. Omit `discover` for a fixed `process/lab` target. See the [process contract](https://github.com/Jacko-John/NeverSSH/blob/main/docs/design.md#45-external-process-transport).
+
 ### Advanced options
 
 All advanced fields are optional and default to safe limits. Size fields accept either integer bytes or readable strings (`"4MB"`, `"64GB"`, `"512KiB"`):
@@ -167,7 +218,7 @@ Restart the MCP server or session after changing configuration.
 
 ```sh
 ~/.local/bin/neverssh doctor
-~/.local/bin/neverssh doctor <host>
+~/.local/bin/neverssh doctor dev-server
 ```
 
 Without a host, the command lists candidates. With a host, it opens a temporary connection and reports the remote Python version, platform, Bash path, and home filesystem type, then cleans up. It uses the same access rules and SSH configuration as the MCP server, which makes it useful for separating local configuration problems from remote environment problems.
@@ -183,6 +234,8 @@ Without a host, the command lists candidates. With a host, it opens a temporary 
 | `SSH_HOST_KEY_ERROR` | Host key is missing or changed | Verify the host out of band and record the correct key locally; NeverSSH does not accept relaxed checking |
 | `SSH_UNAVAILABLE` | OpenSSH client is missing | Install `ssh` and `sftp`, and make them visible to the client |
 | `TARGET_DENIED` | Host `allow` / `deny` rules | Adjust `allow` / `deny`, or connect to an allowed entry |
+| `INVALID_PROCESS_TARGET` | Missing process target or SSH overrides | Refresh the list, copy the full process address and omit user and port |
+| `TRANSFER_UNSUPPORTED` | A process alias has no SFTP data path | Use workspace file tools for text |
 | `RUNTIME_UNSUPPORTED` | Remote Python is older than 3.8 or missing | Install Python 3.8+ on the remote |
 | `BUILD_UNAVAILABLE` | Remote home is not writable, or the build cache cannot be installed | Check home permissions and `~/.neverssh/builds` |
 | `BUILD_MISMATCH` | Local and remote worker builds differ | Reconnect; if it persists, inspect the affected remote build cache |

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0
+
+- Added `process/<alias>` targets for external stdio adapters alongside existing SSH names, with the existing worker protocol, access checks and explicit reconnection after loss. Process targets do not support `transfer`.
+- Added opt-in discovery for external adapters. `host` and `doctor` show short addresses like `inspire/h100`, adding suffixes only to duplicate names. Sessions stay bound to the resource ID when names change.
+- Embedded the Inspire adapter in the MCP bundle. `--inspire ACCOUNT` reuses the local CLI's interpreter and login to discover and connect to running Notebooks via JupyterTerminal. Optional `--inspire-python` and `--inspire-workspace` select the interpreter and workspace.
+- Added automatic environment and desktop proxy selection for release downloads, Inspire API and WebSocket traffic, and SSH connections. Explicit SSH routes and proxy exclusions remain in effect.
+
+### Upgrade notes
+
+Reinstall the [launcher](README.md#快速开始) to enable desktop proxy detection for release downloads. To use Inspire, append `--inspire` and your account alias to the existing MCP arguments and restart the client. See the [Inspire setup guide](adapters/inspire/README.md) for prerequisites and examples.
+
 ## 1.0.1
 
 - Rewrote MCP server instructions, tool descriptions, and parameter schemas so each tool states its target scope, action-specific field constraints, path resolution rules, and foreground wait behavior without exposing disabled `local` or `profile` options.

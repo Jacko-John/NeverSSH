@@ -41,8 +41,8 @@ async function usablePython3(binary: string, signal?: AbortSignal): Promise<bool
 }
 
 /** Locate an executable on PATH using standard Node/Bun filesystem APIs. */
-function which(name: string): string | undefined {
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+export function which(name: string, path = process.env.PATH ?? ""): string | undefined {
+  for (const directory of path.split(delimiter)) {
     if (!directory) continue;
     const candidate = join(directory, name);
     try {

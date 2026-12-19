@@ -117,7 +117,7 @@ async function stageLocalPayload(
   const timeoutMs = ssh.config.transferTimeoutSeconds * 1000;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new ToolError("TRANSFER_TIMEOUT", "Local transfer exceeded its time limit")), timeoutMs);
-  const combined = AbortSignal.any([ssh.connectionSignal(connectionId), deadline.signal, ...(signal ? [signal] : [])]);
+  const combined = AbortSignal.any([ssh.transferSignal(connectionId), deadline.signal, ...(signal ? [signal] : [])]);
   try {
     return await hashPayload(source, ssh.config.maxTransferBytes, combined, destination, hashingProgress("transferring", observe));
   } finally {

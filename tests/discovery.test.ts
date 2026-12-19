@@ -30,6 +30,40 @@ test("returns all candidates in one call and reads current configuration on each
   expect(await discovery.discover()).toEqual({ servers: [] });
 });
 
+test("adding an adapter keeps the SSH inventory and local, with separate access rules for each address", async () => {
+  const sshConfig = join(root, "mixed.conf");
+  await writeFile(sshConfig, "Host GPU dev-server\n  HostName example.invalid\n");
+  const config = { sshConfig, local: true, targets: { gpu: { type: "process", command: "missing-adapter" } } };
+  const discover = async (rules: object) => {
+    const discovery = new Discovery(configSchema.parse({ ...config, ...rules }));
+    return (await discovery.discover()).servers.map(entry => entry.host).sort();
+  };
+  expect(await discover({})).toEqual(["GPU", "dev-server", "local", "process/gpu"]);
+  expect(await discover({ allow: ["gpu"] })).toEqual(["GPU"]);
+  expect(await discover({ allow: ["process/*"] })).toEqual(["process/gpu"]);
+  expect(await discover({ deny: ["process/gpu"] })).toEqual(["GPU", "dev-server", "local"]);
+  expect(await discover({ deny: ["GPU"] })).toEqual(["dev-server", "local", "process/gpu"]);
+});
+
+test("independent providers can advertise the same ID and a failed provider leaves both visible", async () => {
+  const sshConfig = join(root, "multiple-adapters.conf");
+  await writeFile(sshConfig, "Host gpu\n");
+  const provider = {
+    type: "process", discover: true, command: "/bin/echo", args: ['{"hosts":[{"id":"gpu"}]}'],
+  };
+  const discovery = new Discovery(configSchema.parse({
+    sshConfig,
+    targets: { first: provider, broken: { ...provider, command: "/bin/false" }, second: provider },
+  }));
+  const result = await discovery.discover();
+  expect(result.servers.map(server => server.host)).toEqual(["first/gpu", "gpu", "second/gpu"]);
+  expect(result.warnings).toEqual([expect.stringContaining("broken")]);
+  for (const deny of [["first/*"], ["process/first/*"], ["process/*"]]) {
+    const restricted = new Discovery(configSchema.parse({ sshConfig, targets: { first: provider }, deny }));
+    expect((await restricted.discover()).servers).toEqual([{ host: "gpu" }]);
+  }
+});
+
 test("expands literal, character-class, recursive, dotfile, and symlinked Include targets while skipping missing ones", async () => {
   const tree = join(root, "glob-tree");
   await mkdir(join(tree, "nested", "sub"), { recursive: true });

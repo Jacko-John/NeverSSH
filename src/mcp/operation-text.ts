@@ -7,24 +7,32 @@ import { size } from "../tasks/text";
 const text = (value: unknown): string => typeof value === "string" ? value : "";
 const count = (value: unknown): number => typeof value === "number" ? value : 0;
 
-function endpointText(user: string, host: string, port: number | null): string {
+function endpointText(user: string | null, host: string, port: number | null): string {
+  if (user === null) return host;
   return port === null ? `${user}@${host} (local)` : `${user}@${host}:${port}`;
 }
 
-export function hostListText(entries: HostEntry[]): string {
-  if (!entries.length) return "No hosts available.";
-  return entries.map((entry) => {
-    if (entry.kind === "host") {
-      if (entry.status === "available") return entry.host;
-      if (entry.status === "lost") return `${entry.host}  lost  (reconnect with host action=connect)`;
-      return `${entry.host}  connected  ${entry.connection_id}  ${endpointText(entry.user, entry.host, entry.port)}`;
-    }
+function hostLine(entry: HostEntry): string {
+  if (entry.kind === "connection") {
     const endpoint = endpointText(entry.user, entry.host, entry.port);
     return `${entry.connection_id}  ${entry.status}  ${endpoint}`;
-  }).join("\n");
+  }
+  if (entry.status === "available") return entry.host;
+  if (entry.status === "lost") return `${entry.host}  lost  (reconnect with host action=connect)`;
+  const connected = `${entry.host}  connected  ${entry.connection_id}`;
+  if (entry.user === null) return connected;
+  return `${connected}  ${endpointText(entry.user, entry.host, entry.port)}`;
+}
+
+export function hostListText(entries: HostEntry[], warnings: string[] = []): string {
+  const lines = entries.map(entry => entry.label ? `${hostLine(entry)}  ${entry.label}` : hostLine(entry));
+  if (!lines.length) lines.push("No hosts available.");
+  for (const warning of warnings) lines.push(`Warning: ${warning}`);
+  return lines.join("\n");
 }
 
 export function connectText(value: ConnectResult): string {
+  if (value.user === null) return `Connected: ${value.host} (${value.connection_id})`;
   const endpoint = endpointText(value.user, value.host, value.port);
   return value.direct_host
     ? `Connected: ${value.host} (${value.connection_id}, ${endpoint})`

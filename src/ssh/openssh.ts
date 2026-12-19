@@ -3,13 +3,12 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Config, Endpoint, SshTarget } from "../config";
 import { bounded, ToolError } from "../errors";
-import { isLocalHost, resolveLocalTarget } from "./local";
+import { sshProxy } from "../system-proxy";
 
 export type ResolvedSshTarget = {
-  kind: "ssh";
+  kind: "ssh"; proxy?: string;
   target: SshTarget; endpoint: Endpoint; key: string; supportedOptions: ReadonlySet<string>;
 };
-export type ResolvedTarget = ResolvedSshTarget | ReturnType<typeof resolveLocalTarget>;
 
 /** Apply the same non-interactive security and connection policy to SSH and SFTP. */
 function connectionOptions(config: Config, supportedOptions?: ReadonlySet<string>): string[] {
@@ -59,9 +58,8 @@ export function sshFailure(message: string): ToolError {
   return new ToolError(code, message || "SSH connection failed");
 }
 
-/** Resolve the opted-in local target directly and let OpenSSH evaluate its own destinations. */
-export async function resolveTarget(config: Config, target: SshTarget, signal?: AbortSignal, enableLocal = false): Promise<ResolvedTarget> {
-  if (isLocalHost(target.host, enableLocal)) return resolveLocalTarget(target);
+/** Let OpenSSH evaluate its own destinations. */
+export async function resolveSshTarget(config: Config, target: SshTarget, signal?: AbortSignal): Promise<ResolvedSshTarget> {
   const child = spawn("ssh", ["-G", ...sshOptions(config, target, "none", true), target.host], {
     stdio: ["ignore", "pipe", "pipe"], env: sshEnvironment(),
   });
@@ -90,7 +88,11 @@ export async function resolveTarget(config: Config, target: SshTarget, signal?: 
       else supportedOptions.add(name);
     }
     if (!host || !user || !Number.isInteger(port) || port < 1 || port > 65535) return reject(new ToolError("SSH_FAILED", "OpenSSH returned an invalid destination"));
-    resolve({ kind: "ssh", target, endpoint: { host, user, port }, key: createHash("sha256").update(stdout).digest("hex"), supportedOptions });
+    // Never supersede a configured route, including ProxyJump from an Include.
+    const hasRoute = /^(proxyjump|proxycommand)\s+\S/im.test(stdout);
+    const proxy = hasRoute ? undefined : sshProxy(host, port);
+    const key = createHash("sha256").update(stdout).update(proxy ?? "").digest("hex");
+    resolve({ kind: "ssh", target, endpoint: { host, user, port }, key, supportedOptions, ...(proxy ? { proxy } : {}) });
   }));
   try { return await bounded(completion, 10000, "SSH_TIMEOUT", "SSH configuration resolution timed out", signal); }
   finally { if (child.exitCode === null) child.kill("SIGKILL"); }

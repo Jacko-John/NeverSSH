@@ -105,9 +105,55 @@ cached_bundle() {
   if [ -n "$newest" ]; then printf '%s\n' "$newest"; fi
 }
 
+# Bootstrapping predates the JS bundle. Scope settings to curl so a cold
+# download never changes proxy precedence for SSH, adapters or local jobs.
+release_curl() (
+  settings=$(
+    if command -v scutil >/dev/null 2>&1 || [ -x /usr/sbin/scutil ]; then
+      scutil_path=$(command -v scutil || printf /usr/sbin/scutil)
+      "$scutil_path" --proxy 2>/dev/null | awk '
+        $2 == ":" { v[$1] = $3 }
+        /ExceptionsList/ { exceptions=1; next }
+        /}/ { exceptions=0 }
+        exceptions && $1 ~ /^[0-9]+$/ { sub(/^\*\./,".",$3); bypass=bypass "," $3 }
+        END {
+          if (v["HTTPSEnable"] == 1) proxy="http://" v["HTTPSProxy"] ":" v["HTTPSPort"]
+          else if (v["HTTPEnable"] == 1) proxy="http://" v["HTTPProxy"] ":" v["HTTPPort"]
+          else if (v["SOCKSEnable"] == 1) proxy="socks5h://" v["SOCKSProxy"] ":" v["SOCKSPort"]
+          print proxy "|" bypass
+        }'
+    elif [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gsettings >/dev/null 2>&1; then
+      gsettings list-recursively org.gnome.system.proxy 2>/dev/null | tr -d "\047[]" | awk '
+        $2 == "mode" { manual=($3 == "manual") }
+        $2 == "ignore-hosts" { for(i=3;i<=NF;i++){ sub(/^\*\./,".",$i); bypass=bypass $i } }
+        $2 == "host" || $2 == "port" { sub(/^org.gnome.system.proxy./,"",$1); v[$1,$2]=$3 }
+        END {
+          if (!manual) exit
+          split("https http socks", protocols, " ")
+          for(i=1;i<=3;i++){
+            p=protocols[i]
+            if (v[p,"host"] && v[p,"port"]) {
+              print (p == "socks" ? "socks5h://" : "http://") v[p,"host"] ":" v[p,"port"] "|," bypass
+              exit
+            }
+          }
+        }'
+    fi
+  )
+  selected=${https_proxy:-${HTTPS_PROXY:-${all_proxy:-${ALL_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}}
+  if [ -z "$selected" ]; then selected=${settings%%|*}; fi
+  if [ -n "$selected" ]; then export https_proxy="$selected"; fi
+  bypass=${no_proxy:-${NO_PROXY:-}}
+  case "$bypass" in
+    '*') export no_proxy='*' ;;
+    *) if [ -n "$settings" ]; then export no_proxy="$bypass${settings#*|}"; fi ;;
+  esac
+  exec curl "$@"
+)
+
 # Ask GitHub for the current release tag; empty output means the network failed.
 resolve_tag() {
-  url=$(curl --proto '=https' --tlsv1.2 -fsSLI --connect-timeout 5 --max-time 15 \
+  url=$(release_curl --proto '=https' --tlsv1.2 -fsSLI --connect-timeout 5 --max-time 15 \
     -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null) || url=""
   tag=${url##*/}
   if valid_tag "$tag"; then printf '%s\n' "$tag"; fi
@@ -137,7 +183,7 @@ cache_release() (
     if [ -f "$previous" ]; then
       write_atomic "$file" cat "$previous" || exit 1
     else
-      write_atomic "$file" curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 120 \
+      write_atomic "$file" release_curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 120 \
         "https://github.com/$REPO/releases/download/$tag/neverssh.js" || exit 1
     fi
   fi

@@ -56,7 +56,8 @@ test("empty configuration inherits SSH access and rejects credentials and legacy
   expect(configSchema.safeParse({ maxTaskOutputBytes: 0 }).success).toBe(false);
   expect(configSchema.safeParse({ maxArchiveBytes: -1 }).success).toBe(false);
   expect(() => configSchema.parse({ password: "unused" })).toThrow();
-  expect(() => configSchema.parse({ targets: {} })).toThrow();
+  expect(config.targets).toEqual({});
+  expect(() => configSchema.parse({ targets: { old: { host: "server" } } })).toThrow();
   for (const host of ["-oProxyCommand=bad", "user@host", "host$(touch bad)", "host\nother"]) expect(hostField.safeParse(host).success).toBe(false);
 });
 

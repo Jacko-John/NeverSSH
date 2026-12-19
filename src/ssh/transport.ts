@@ -1,12 +1,17 @@
-/** Manage connection identities and the lifetime of SSH and local worker processes. */
+/** Manage worker connections, shared startup, and cleanup across transports. */
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { connectSchema, MAX_HOST_ALIASES, targetAllowed, type Config, type Endpoint, type SshTarget } from "../config";
+import { connectSchema, MAX_HOST_ALIASES, processAddress, targetAllowed, type Config, type Endpoint, type SshTarget } from "../config";
 import type { RemoteChannel, RemoteResult } from "./request-channel";
 import { checkAbort, ToolError } from "../errors";
 import { ShortIds } from "../ids";
-import { resolveTarget, sftpOptions, sshEnvironment, sshFailure, sshOptions, type ResolvedSshTarget, type ResolvedTarget } from "./openssh";
+import { sftpOptions, sshEnvironment, sshFailure, sshOptions, type ResolvedSshTarget } from "./openssh";
+import { resolveTarget, type ResolvedTarget } from "./targets";
+import { startAdapter } from "./process";
+import { proxyCommand, tunnelEnvironment } from "./proxy-command";
+import { AdapterDiscovery } from "./adapter-discovery";
+import type { DiscoveredHost } from "./discovery";
 import { isLocalHost, startLocalWorker } from "./local";
 import { copyLocalTransfer, sftpCommand, type TransferAction } from "../files/transfer-io";
 import { WorkerClient, WORKER_BOOTSTRAP, type CleanupStatus } from "./worker-client";
@@ -16,12 +21,11 @@ import { WaitBudget } from "./wait-queue";
 export type { RemoteResult } from "./request-channel";
 
 /** Internal connection metadata for lifecycle management and host-list formatting. */
-export type ConnectionSummary = { connection_id: string; host: string; user: string; port: number | null };
+export type ConnectionSummary = Endpoint & { connection_id: string };
 export type ConnectResult = ConnectionSummary & { direct_host: boolean };
 export type HostEntry =
-  | { kind: "host"; host: string; status: "available" }
-  | { kind: "host"; host: string; status: "connected" | "lost"; connection_id: string; user: string; port: number | null }
-  | { kind: "connection"; connection_id: string; host: string; user: string; port: number | null; status: "connected" | "lost" };
+  | (DiscoveredHost & { kind: "host"; status: "available" })
+  | (ConnectionSummary & { kind: "host" | "connection"; status: "connected" | "lost"; label?: string });
 
 export function isConnectionHandle(value: string): boolean {
   return /^conn_[a-f0-9]{8}$/.test(value);
@@ -32,8 +36,11 @@ const CLOSE_TIMEOUT_MS = 10_000;
 const SHUTDOWN_TIMEOUT_MS = 6_000;
 const SFTP_STOP_TIMEOUT_MS = 2_000;
 
-type WorkerLink = { execution: "local" } | {
-  execution: "remote"; master: ChildProcess; socket: string; supportedOptions: ReadonlySet<string>;
+type WorkerLink = { kind: "local"; execution: "local" } | {
+  kind: "process"; execution: "remote"; stop: () => void;
+} | {
+  kind: "ssh"; execution: "remote"; master: ChildProcess; socket: string; supportedOptions: ReadonlySet<string>;
+  proxied: boolean;
 };
 type Connection = {
   id: string;
@@ -70,6 +77,7 @@ export class SshTransport {
   private connections = new Map<string, Connection>();
   private reusable = new Map<string, Connection>();
   private hostBindings = new Map<string, Connection | LostBinding>();
+  private readonly hostCapacity: number;
   private connectingHosts = 0;
   private pending = new Map<string, SharedOperation<Connection>>();
   private readonly ids = new ShortIds();
@@ -77,7 +85,11 @@ export class SshTransport {
   private lifetime = new AbortController();
   private closed = false;
 
-  constructor(readonly config: Config) {}
+  constructor(readonly config: Config, private readonly adapters = new AdapterDiscovery()) {
+    const specs = Object.values(config.targets);
+    const discovered = specs.some(spec => spec.discover) ? MAX_HOST_ALIASES : 0;
+    this.hostCapacity = MAX_HOST_ALIASES + Number(config.local) + specs.length + discovered;
+  }
 
   /** Retain lost/closed handles for explicit cleanup and previously collected job output. */
   get(id: string): Connection {
@@ -97,7 +109,7 @@ export class SshTransport {
   private ready(id: string, allowDraining = false): Connection {
     const connection = this.get(id);
     if (this.closed) {
-      throw new ToolError("CONNECTION_LOST", "SSH transport is shutting down");
+      throw new ToolError("CONNECTION_LOST", "Transport is shutting down");
     }
     if (connection.state !== "ready" && !(allowDraining && connection.state === "draining")) {
       throw new ToolError("CONNECTION_LOST", `Connection is ${connection.state}; reconnect with host(action="connect") to obtain a ready handle`);
@@ -106,7 +118,18 @@ export class SshTransport {
   }
 
   private hostKey(host: string): string {
-    return isLocalHost(host, this.config.local) ? "local" : `ssh:${host.toLowerCase()}`;
+    if (isLocalHost(host, this.config.local)) return "local";
+    const normalized = host.toLowerCase();
+    const address = processAddress(normalized);
+    if (address?.name !== undefined) {
+      const key = this.adapters.key(address.alias, address.name);
+      // A refresh can give a connected resource a different short address.
+      if (key && !targetAllowed(this.config, { host }, { host, user: null, port: null })) {
+        throw new ToolError("TARGET_DENIED", "Target is outside the configured access policy");
+      }
+      if (key) return key;
+    }
+    return `host:${normalized}`;
   }
 
   private lostBindingById(id: string): LostBinding | undefined {
@@ -155,13 +178,12 @@ export class SshTransport {
   }
 
   /** Connect explicitly (or reuse an existing ready connection for the resolved endpoint). */
-  async connect(target: SshTarget, timeoutSeconds = 60, signal?: AbortSignal): Promise<ConnectResult> {
+  async connect(target: SshTarget, timeoutSeconds = 60, signal?: AbortSignal, mode: "explicit" | "lazy" = "explicit"): Promise<ConnectResult> {
     connectSchema.parse({ ...target, timeout_seconds: timeoutSeconds });
     const directHost = target.user === undefined && target.port === undefined;
     const key = this.hostKey(target.host);
-    const capacity = MAX_HOST_ALIASES + Number(this.config.local);
     // Reserve before awaiting resolution. Existing lost aliases must always be able to reconnect.
-    if (directHost && !this.hostBindings.has(key) && this.hostBindings.size + this.connectingHosts >= capacity) {
+    if (directHost && !this.hostBindings.has(key) && this.hostBindings.size + this.connectingHosts >= this.hostCapacity) {
       throw new ToolError("CONNECTION_BUSY", "Host registry is full. Close an unused connection or reconnect and cleanly close a lost host.");
     }
     if (directHost) this.connectingHosts++;
@@ -173,11 +195,11 @@ export class SshTransport {
     const combined = AbortSignal.any([this.lifetime.signal, controller.signal, ...(signal ? [signal] : [])]);
 
     try {
-      const connection = await this.connectTarget(target, combined);
+      const connection = await this.connectTarget(target, combined, mode);
       checkAbort(combined);
       this.ready(connection.id);
       connection.published = true;
-      if (directHost) this.hostBindings.set(key, connection);
+      if (directHost) this.hostBindings.set(connection.link.kind === "process" ? connection.key : key, connection);
       return {
         connection_id: connection.id,
         host: target.host,
@@ -206,7 +228,7 @@ export class SshTransport {
       }
       throw new ToolError("CONNECTION_LOST", `Connection to ${target} is ${bound.state}; reconnect with host(action="connect", target="${target}").`);
     }
-    const { connection_id } = await this.connect({ host: target }, 60, signal);
+    const { connection_id } = await this.connect({ host: target }, 60, signal, "lazy");
     return connection_id;
   }
 
@@ -220,7 +242,7 @@ export class SshTransport {
     const bound = this.hostBindings.get(key);
     if (bound) return bound.id;
     const matches = [...this.connections.values()].filter((connection) =>
-      connection.state !== "closed" && this.hostKey(connection.target.host) === key);
+      connection.state !== "closed" && connection.link.kind === "ssh" && this.hostKey(connection.target.host) === key);
     if (matches.length === 1) return matches[0]!.id;
     if (matches.length > 1) {
       throw new ToolError("AMBIGUOUS_TARGET", `Multiple connections exist for ${target}; specify the conn_ handle from host(action="list").`);
@@ -229,19 +251,19 @@ export class SshTransport {
   }
 
   /** Combine discovered hosts with live and lost connection records for host(action="list"). */
-  hostStatus(discoveredHosts: string[]): HostEntry[] {
+  hostStatus(discoveredHosts: DiscoveredHost[]): HostEntry[] {
     const entries: HostEntry[] = [];
     const covered = new Set<string>();
-    for (const host of discoveredHosts) {
-      const bound = this.hostBindings.get(this.hostKey(host));
+    for (const entry of discoveredHosts) {
+      const bound = this.hostBindings.get(this.hostKey(entry.host));
       if (bound && ((bound.state === "ready" && bound.published) || bound.state === "lost")) {
         covered.add(bound.id);
         entries.push({
-          kind: "host", host, status: bound.state === "ready" ? "connected" : "lost",
+          kind: "host", ...entry, status: bound.state === "ready" ? "connected" : "lost",
           connection_id: bound.id, user: bound.endpoint.user, port: bound.endpoint.port,
         });
       } else {
-        entries.push({ kind: "host", host, status: "available" });
+        entries.push({ kind: "host", ...entry, status: "available" });
       }
     }
     if (!this.closed) {
@@ -262,13 +284,24 @@ export class SshTransport {
   }
 
   /** Authorize the effective destination before reusing or starting its connection. */
-  private async connectTarget(target: SshTarget, signal: AbortSignal): Promise<Connection> {
-    if (this.closed) throw new ToolError("CONNECTION_LOST", "SSH transport is closed");
+  private async connectTarget(target: SshTarget, signal: AbortSignal, mode: "explicit" | "lazy"): Promise<Connection> {
+    if (this.closed) throw new ToolError("CONNECTION_LOST", "Transport is closed");
     checkAbort(signal);
 
-    const resolved = await resolveTarget(this.config, target, signal, this.config.local);
+    const resolved = await resolveTarget(this.config, target, signal);
     if (!targetAllowed(this.config, target, resolved.endpoint)) {
-      throw new ToolError("TARGET_DENIED", "Target is outside the configured SSH access policy");
+      throw new ToolError("TARGET_DENIED", "Target is outside the configured access policy");
+    }
+    if (resolved.kind === "process" && resolved.name !== undefined) {
+      const selected = await this.adapters.select(resolved.alias, resolved.spec, resolved.name, signal);
+      checkAbort(signal);
+      resolved.key = selected.key;
+      resolved.selector = selected.selector;
+      // A cold name may resolve to a previously lost ID after a collision appears or disappears.
+      const bound = this.hostBindings.get(selected.key);
+      if (mode === "lazy" && bound && bound.state !== "ready") {
+        throw new ToolError("CONNECTION_LOST", 'Inspect the previous connection and reconnect with host(action="connect").');
+      }
     }
     const existing = this.reusable.get(resolved.key);
     if (existing?.state === "ready") return existing;
@@ -303,9 +336,11 @@ export class SshTransport {
     const archiveSessionId = id.slice(5);
     let socket: string | undefined;
     let master: ChildProcess | undefined;
+    let adapter: ReturnType<typeof startAdapter> | undefined;
     let worker: WorkerClient | undefined;
     const abort = () => {
       worker?.disconnect("Connection preparation cancelled");
+      adapter?.stop();
       master?.kill("SIGTERM");
     };
     signal.addEventListener("abort", abort, { once: true });
@@ -315,16 +350,23 @@ export class SshTransport {
       let link: WorkerLink;
       let child: ChildProcessWithoutNullStreams;
       if (resolved.kind === "local") {
-        link = { execution: "local" };
+        link = { kind: "local", execution: "local" };
         child = await startLocalWorker(signal);
         checkAbort(signal);
+      } else if (resolved.kind === "process") {
+        adapter = startAdapter(resolved.spec, { mode: "worker", target: resolved.selector });
+        link = { kind: "process", execution: "remote", stop: adapter.stop };
+        child = adapter.child;
       } else {
         socket = `${await this.directory}/${archiveSessionId}`;
         checkAbort(signal);
         master = await this.startMaster(resolved, socket, signal);
-        link = { execution: "remote", master, socket, supportedOptions: resolved.supportedOptions };
+        link = { kind: "ssh", execution: "remote", master, socket, supportedOptions: resolved.supportedOptions,
+          proxied: !!resolved.proxy };
         child = spawn("ssh", [
           ...sshOptions(this.config, target, socket, false, link.supportedOptions),
+          // Do not let a vanished multiplexing socket trigger a direct connection.
+          ...(link.proxied ? ["-o", "ProxyCommand=false"] : []),
           target.host, `exec python3 -I -B -u -c ${shellQuote(WORKER_BOOTSTRAP)}`,
         ], { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment() });
       }
@@ -364,9 +406,15 @@ export class SshTransport {
   }
 
   /** Wait for the private control socket, retaining bounded native SSH diagnostics on failure. */
-  private async startMaster({ target, supportedOptions }: ResolvedSshTarget, socket: string, signal: AbortSignal): Promise<ChildProcess> {
-    const child = spawn("ssh", [...sshOptions(this.config, target, socket, true, supportedOptions), target.host], {
-      stdio: ["ignore", "ignore", "pipe"], env: sshEnvironment(),
+  private async startMaster({ target, endpoint, supportedOptions, proxy }: ResolvedSshTarget, socket: string, signal: AbortSignal): Promise<ChildProcess> {
+    const args = sshOptions(this.config, target, socket, true, supportedOptions);
+    const env = sshEnvironment();
+    if (proxy) {
+      args.push("-o", proxyCommand, "-o", "ProxyUseFdpass=no");
+      Object.assign(env, tunnelEnvironment(proxy, endpoint.host, endpoint.port!));
+    }
+    const child = spawn("ssh", [...args, target.host], {
+      stdio: ["ignore", "ignore", "pipe"], env,
     });
     let diagnostic = "";
     let failure: Error | undefined;
@@ -407,10 +455,11 @@ export class SshTransport {
     if (connection.state === "closed") return;
     if (connection.state !== "closing") {
       connection.state = "lost";
-      if (connection.link.execution === "remote") connection.link.master.kill("SIGTERM");
+      if (connection.link.kind === "ssh") connection.link.master.kill("SIGTERM");
     }
     this.retire(connection);
     connection.worker.disconnect(diagnostic);
+    if (connection.link.kind === "process") connection.link.stop();
   }
 
   /** Open a request within an existing connection; worker admission handles concurrent shutdown. */
@@ -440,14 +489,23 @@ export class SshTransport {
     return this.get(id).worker.home;
   }
 
+  /** Reject unsupported transfers before task admission, staging or local payload access. */
+  private transferConnection(id: string, allowDraining = false) {
+    const connection = this.ready(id, allowDraining);
+    if (connection.link.kind === "process") {
+      throw new ToolError("TRANSFER_UNSUPPORTED", "Process targets do not support transfer. Use the file tools for text.");
+    }
+    return connection;
+  }
+
   /** Background transfers also observe connection loss during local staging or verification. */
-  connectionSignal(id: string): AbortSignal {
-    return this.ready(id).lifetime.signal;
+  transferSignal(id: string): AbortSignal {
+    return this.transferConnection(id).lifetime.signal;
   }
 
   /** Share subsystem discovery while each caller cancels only its own wait. */
   async prepareSftp(id: string, signal?: AbortSignal): Promise<void> {
-    const connection = this.ready(id);
+    const connection = this.transferConnection(id);
     checkAbort(signal);
     let probe = connection.sftpProbe;
     if (connection.link.execution === "local" || probe === true) return;
@@ -478,7 +536,7 @@ export class SshTransport {
   /** Move staged bytes using the selected connection, with the same lifetime and deadline. */
   async transfer(id: string, action: TransferAction, signal: AbortSignal | undefined, timeoutMs: number): Promise<void> {
     const cleanup = action.op === "rm";
-    const connection = this.ready(id, cleanup);
+    const connection = this.transferConnection(id, cleanup);
     if (connection.link.execution === "remote") {
       return this.sftp(id, [sftpCommand(action)], signal, timeoutMs, cleanup);
     }
@@ -498,14 +556,15 @@ export class SshTransport {
 
   /** Run a batch of SFTP commands over the existing ControlMaster instead of the worker protocol. */
   async sftp(id: string, commands: string[], signal?: AbortSignal, timeoutMs = 120000, allowDraining = false): Promise<void> {
-    const connection = this.ready(id, allowDraining);
+    const connection = this.transferConnection(id, allowDraining);
     const link = connection.link;
-    if (link.execution !== "remote") throw new ToolError("SFTP_UNAVAILABLE", "Local connections transfer files directly");
+    if (link.kind !== "ssh") throw new ToolError("SFTP_UNAVAILABLE", "Local connections transfer files directly");
     const operationSignal = this.requestSignal(connection, signal, allowDraining);
     const combined = AbortSignal.any([this.lifetime.signal, connection.lifetime.signal, ...(operationSignal ? [operationSignal] : [])]);
     checkAbort(combined);
     const child = spawn("sftp", [
       ...sftpOptions(this.config, connection.target, link.socket, link.supportedOptions),
+      ...(link.proxied ? ["-o", "ProxyCommand=false"] : []),
       "-q", "-b", "-", connection.target.host,
     ], { stdio: ["pipe", "pipe", "pipe"], env: sshEnvironment(), detached: true });
     let stderr = "";
@@ -613,9 +672,10 @@ export class SshTransport {
     } finally {
       await Promise.allSettled([...connection.transferRequests]);
       connection.worker.disconnect("Connection closed");
+      if (connection.link.kind === "process") connection.link.stop();
       this.releaseHostBindings(connection, wasLost || connection.cleanup !== "confirmed");
       connection.state = "closed";
-      if (connection.link.execution === "remote") {
+      if (connection.link.kind === "ssh") {
         connection.link.master.kill("SIGTERM");
         await rm(connection.link.socket, { force: true });
       }
@@ -627,6 +687,7 @@ export class SshTransport {
     this.closed = true;
     this.lifetime.abort();
     for (const pending of this.pending.values()) pending.controller.abort();
+    await this.adapters.close();
     await Promise.allSettled([...this.pending.values()].map((pending) => pending.promise));
     await Promise.allSettled([...this.connections.values()].map((connection) => this.beginClose(connection, SHUTDOWN_TIMEOUT_MS)));
     await rm(await this.directory, { recursive: true, force: true });

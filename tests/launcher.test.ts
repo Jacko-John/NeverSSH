@@ -44,6 +44,9 @@ async function fixture(options: { nodeVersion?: string | null; withBun?: boolean
   await mkdir(cache, { recursive: true });
   const scripts: Record<string, string> = {
     curl: `#!/bin/sh
+if [ "$LAUNCHER_TEST_MODE" = "record-proxy" ]; then
+  printf '%s %s\\n' "$https_proxy" "$no_proxy" >> "$HOME/proxy-log"
+fi
 request=download
 out=""
 url=""
@@ -120,10 +123,10 @@ printf 'bun:%s\n' "$@"
       return path;
     },
     /** Separate the foreground result from fd 3's EOF after all refresh descendants exit. */
-    launch(mode = "success", tag = NEW_TAG, gate = "", args = ["--version"]) {
+    launch(mode = "success", tag = NEW_TAG, gate = "", args = ["--version"], env: NodeJS.ProcessEnv = {}) {
       const child = spawn(LAUNCHER, args, {
         env: {
-          ...process.env, HOME: directory, BUN_INSTALL: directory,
+          ...process.env, ...env, HOME: directory, BUN_INSTALL: directory,
           PATH: `${bin}:${basePath}`, XDG_CACHE_HOME: cacheRoot,
           LAUNCHER_TEST_MODE: mode, LAUNCHER_TEST_TAG: tag,
           LAUNCHER_TEST_CACHE: cache, LAUNCHER_TEST_GATE: gate,
@@ -160,6 +163,31 @@ async function drain(launch: ReturnType<Awaited<ReturnType<typeof fixture>>["lau
   await launch.done;
   return result;
 }
+
+test("both release checks and downloads inherit desktop settings or explicit overrides", async () => {
+  for (const explicit of [false, true]) {
+    const setup = await fixture();
+    await writeFile(join(setup.bin, "scutil"), `#!/bin/sh
+cat <<'EOF'
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 8118
+  ExceptionsList : <array> {
+    0 : *.lab
+  }
+EOF
+`, { mode: 0o700 });
+    const result = await drain(setup.launch("record-proxy", NEW_TAG, "", ["--version"], {
+      http_proxy: "", HTTP_PROXY: "", https_proxy: "", all_proxy: "", ALL_PROXY: "",
+      HTTPS_PROXY: explicit ? "http://127.0.0.1:8888" : "", NO_PROXY: "example.org", no_proxy: "",
+    }));
+    expect(result.exitCode, result.stderr).toBe(0);
+    const url = explicit ? "http://127.0.0.1:8888" : "http://127.0.0.1:8118";
+    expect(await readFile(join(setup.bin, "..", "proxy-log"), "utf8")).toBe(
+      (url + " example.org,.lab\n").repeat(2),
+    );
+  }
+});
 
 test("a cached 0.x release starts with Bun before refresh and the next 1.x launch prefers Node", async () => {
   const setup = await fixture();

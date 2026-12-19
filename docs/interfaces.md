@@ -1,6 +1,6 @@
 # NeverSSH 工具接口（v1.0）
 
-NeverSSH 提供 9 个精简 MCP 工具，以统一的 `target` 参数操作远程 SSH 主机和（可选启用的）本机 `local`：
+NeverSSH 提供 9 个 MCP 工具，以统一的 `target` 参数操作 SSH 主机、已配置的进程别名和可选的本机 `local`。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -22,6 +22,8 @@ NeverSSH 提供 9 个精简 MCP 工具，以统一的 `target` 参数操作远�
 - **连接句柄**（`conn_` + 8 位小写十六进制，如 `conn_7a2c9d4f`）：由 `host(action="connect")` 返回，用于需要覆盖默认 `user` 或 `port` 的连接。
 
 启用本机模式时，精确拼写的 `local` 指向本机。SSH 配置中的 `LOCAL` 仍可用作远端别名，两者各自维护连接。
+
+启动参数 `--inspire sii` 启用内置适配器，复用本机 Inspire CLI 的 Python 环境和账号。运行中的 Notebook 使用 `inspire/h100` 等短名。其他[进程目标](design.md#45-external-process-transport)可在本机 `targets` 下声明。固定目标使用 `process/<别名>`，开启 `discover: true` 时使用 `<适配器配置名>/<主机名>`。重名时复制列表中带短后缀的地址。SSH 主机保留原名。[系统代理](../skills/neverssh/references/installation.md#system-proxies)由本机选择，MCP 工具不接收代理凭据、适配器命令或启动参数。
 
 任务 ID 带 `task_` 前缀（如 `task_c2f091ab`），不可作为 `target` 使用。设计动机与安全护栏见[架构设计](design.md)，版本与构建缓存见[版本与兼容](compatibility.md)。
 
@@ -96,7 +98,9 @@ Closed conn_7a2c9d4f (remote cleanup confirmed).
 
 ### 行为和失败情况
 
-- `list` 扫描本地 SSH 配置（含静态 `Include`）并按 `allow`/`deny` 策略过滤，启用 `local` 时包含 `local`；不会主动登录。
+- `list` 合并本地 SSH 配置（含静态 `Include`）、固定进程目标、自动发现结果和已启用的 `local`。访问规则匹配完整地址，如 `inspire/*`。列出时仅执行启用发现的适配器查询，不会启动 Worker。
+- 发现失败或仅返回部分结果时，列表附带 `Warning`。仍可使用其他主机。刷新不会关闭已建立的连接，未出现在最新列表中的活动或掉线连接会单独显示连接句柄。
+- 首次连接动态地址时会重新查询对应适配器。目标必须仍在列表中，省略 `user` 和 `port`。成功时返回 `Connected: <完整地址> (<conn_id>)`。适配器与同名 SSH 的连接、任务和掉线状态相互独立。
 - `connect` 支持显式重连掉线主机或覆盖 `user`/`port`。连接 `local` 时不得传 `user`/`port`（否则报 `INVALID_LOCAL_TARGET`）。
 - `close` 立即停止接单、取消活动命令与传输（传输最多预留 15 秒清理暂存）；正常关闭且确认清理后解除该主机的活动绑定，后续可按主机名懒建连，但意外断线或清理未确认的连接在关闭后仍保留掉线标记，必须先检查状态再显式 `host(action="connect")` 恢复。已收集的任务输出仍可通过原 `task_id` 查询。
 
@@ -104,8 +108,11 @@ Closed conn_7a2c9d4f (remote cleanup confirmed).
 | --- | --- | --- |
 | `TARGET_DENIED` | 目标不在本地 `access` 策略允许范围内 | 检查本地访问配置 |
 | `INVALID_LOCAL_TARGET` | 对 `local` 传了 `user` 或 `port` | 省略 `user` 和 `port` |
+| `INVALID_PROCESS_TARGET` | 目标已离开列表、地址缺失或传了 SSH 参数 | 省略 `user` 和 `port`，刷新后复制完整地址 |
+| `DISCOVERY_FAILED` / `DISCOVERY_TIMEOUT` | 新建连接时无法获取适配器列表 | 检查程序路径、账号登录及服务可用性 |
 | `CONNECTION_NOT_FOUND` | 连接不存在或未建立 | 用 `host(action="list")` 查看状态 |
-| `AMBIGUOUS_TARGET` | 同一主机存在多条不同账号/端口的连接 | 传入具体的 `conn_...` 句柄 |
+| `AMBIGUOUS_TARGET` | 存在同名主机或同一主机存在多条不同账号/端口的连接 | 使用列表中的带后缀地址或具体的 `conn_...` 句柄 |
+| `TARGET_CHANGED` | 上次列出的名称已指向另一实例 | 重新调用 `host({})`，核对目标后再连接 |
 | `SSH_*` / `CONNECT_TIMEOUT` | OpenSSH 配置、认证、主机密钥或建连超时 | 检查本机 SSH 配置与网络 |
 | `RUNTIME_UNSUPPORTED` / `BUILD_UNAVAILABLE` | 目标主机缺少 Python 3.8+ 或缓存目录不可写 | 检查目标主机环境 |
 
@@ -481,7 +488,7 @@ The file /srv/app/notes.txt has been updated successfully.
 
 ## transfer
 
-在 MCP 宿主机（`local_path`）和目标主机（`remote_path`）之间上传或下载二进制文件。远程主机复用 OpenSSH ControlMaster 走 SFTP；`local` 主机单次流式暂存并校验后原子提交。
+在 MCP 宿主机（`local_path`）和目标主机（`remote_path`）之间上传或下载二进制文件。SSH 目标复用 OpenSSH ControlMaster 走 SFTP。`local` 主机单次流式暂存并校验后原子提交。进程目标返回 `TRANSFER_UNSUPPORTED`，不会创建传输任务或读写本机文件内容。
 
 ### 参数
 

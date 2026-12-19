@@ -1,16 +1,18 @@
 ---
 name: neverssh
-description: Operate remote servers (and optionally local host) through NeverSSH MCP tools (host, workspace_open, skill_read, bash, task, read_file, write_file, edit_file, transfer). Use whenever a task touches another machine over SSH or when NeverSSH needs setup/troubleshooting. Prefer NeverSSH tools over raw ssh, scp, or sftp.
+description: Set up and use NeverSSH MCP for OpenSSH hosts, Inspire Notebooks, other process adapters and optional local access. Use for remote work and NeverSSH installation or troubleshooting. Prefer NeverSSH tools over raw ssh, scp, or sftp.
 ---
 
 # NeverSSH
 
-NeverSSH exposes your existing OpenSSH targets (and optionally `local`) through 9 Claude Code–aligned MCP tools. Every tool targets `target`:
+NeverSSH exposes OpenSSH hosts, configured process aliases and optional `local` through 9 MCP tools. Every tool targets `target`:
 - `ws_...` (from `workspace_open`) — project workspace mode (root-relative paths, `AGENTS.md` gating, project skills).
 - `<host>` (e.g. `dev-server`, `local`) — host mode; connects lazily on first use and reuses the session.
 - `conn_...` (from `host(action="connect")`) — explicit connection handle (used when overriding `user`/`port`).
 
-If NeverSSH tools are missing, install them from [references/installation.md](references/installation.md).
+For setup or missing tools, follow [installation](references/installation.md). The release runs on Node.js 22+ or Bun 1.3+. For [Inspire](references/installation.md#inspire-notebooks), append `--inspire <account>` to the server arguments. The bundled adapter reuses the installed CLI's Python and login. Keep existing SSH targets. Check [system proxy and bypass settings](references/installation.md#system-proxies) for connection failures.
+
+Copy the first column of `host({})` for an adapter. Discovered hosts use `adapter/name` (e.g. `inspire/h100`), with a short suffix only for duplicates. Fixed targets use `process/<alias>`. On `TARGET_CHANGED` or ambiguity refresh the list and verify the intended host. Check warnings for incomplete results. Bare names keep their SSH routing. Omit SSH user and port overrides for adapters. Use normal workspace, Bash and file tools. Binary `transfer` is unavailable for these hosts.
 
 ## Core workflow
 

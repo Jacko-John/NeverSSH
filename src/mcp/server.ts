@@ -30,14 +30,16 @@ function textResult(text: string, isError = false): CallToolResult {
 
 function buildInstructions(runtime: Runtime): string {
   const { local, profile } = runtime.config;
-  const summaryLine = local
-    ? 'Operate on OpenSSH hosts or "local" (this machine). Pass ws_... from workspace_open for projects, a host name or "local" to connect lazily, or conn_... from host(action="connect").'
-    : 'Operate on remote hosts via local OpenSSH (client tools act locally). Pass ws_... from workspace_open for projects, a host name to connect lazily, or conn_... from host(action="connect").';
+  const hosts = local ? 'remote hosts or "local" (this machine)' : "remote hosts";
+  const summaryLine = `Operate on ${hosts}. Pass ws_... from workspace_open for projects, a host name to connect lazily, or conn_... from host(action="connect").`;
   const profileLine = profile.enabled
     ? "Personal rules and skills load once per session; omit target in skill_read for personal skills."
     : "";
   return [
     summaryLine,
+    Object.keys(runtime.config.targets).length
+      ? "Use adapter/name for discovery or process/alias for fixed targets. Copy the first column of host list, including any suffix for duplicate names. Bare names keep SSH routing. Omit SSH user/port for adapters and use file tools directly. Adapters do not support transfer."
+      : "",
     "Open projects with workspace_open first; edit files on target directly instead of downloading and re-uploading. Prefer these tools over raw ssh/scp/sftp.",
     profileLine,
     'Read existing files in full before edit_file or overwriting write_file (single-file bash views with stdout also count). bash is stateless and non-interactive (no PTY; use cwd, inline env vars), is not sandboxed, and attaches new cwd rules after running (do not replay). Expiring wait_seconds moves bash/transfer to background and returns task_id; wait with task(action="output", task_id, wait_seconds=-1).',
@@ -47,12 +49,10 @@ function buildInstructions(runtime: Runtime): string {
 
 function buildToolDescriptions(runtime: Runtime) {
   const { local, profile } = runtime.config;
-  const targetScope = local ? 'an OpenSSH host or "local"' : "a remote OpenSSH host";
+  const targetScope = local ? 'a host or "local"' : "a remote host";
 
   return {
-    host: local
-      ? 'List allowed OpenSSH hosts, "local", and connection status ("list"), connect explicitly for user/port/timeout overrides or reconnects ("connect", returns conn_...), or close a connection and stop its tasks ("close"). Workspace, file, bash, and transfer tools connect lazily by host name.'
-      : 'List allowed remote OpenSSH hosts and connection status ("list"), connect explicitly for user/port/timeout overrides or reconnects ("connect", returns conn_...), or close a connection and stop its tasks ("close"). Workspace, file, bash, and transfer tools connect lazily by host name.',
+    host: `List allowed hosts${local ? ' including "local"' : ""} and connection status ("list"), connect explicitly for SSH overrides, timeout or reconnects ("connect", returns conn_...), or close a connection and stop its tasks ("close").`,
     workspace_open:
       `Open or refresh a project directory on ${targetScope} (connects lazily). Returns a ws_... handle for other tools' target, plus Git status, entry files, root AGENTS.md, and project skills.`,
     skill_read: profile.enabled
@@ -69,7 +69,7 @@ function buildToolDescriptions(runtime: Runtime) {
     edit_file:
       `Replace exact text in a UTF-8 file on ${targetScope}. Read all pages of the file first; old_string must match uniquely unless replace_all=true.`,
     transfer:
-      `Upload or download a file between local_path on the MCP server host and remote_path on ${targetScope}. Use for binary or existing local files; edit text files on target directly.`,
+      `Upload or download a file between local_path on the MCP server host and remote_path on an SSH host${local ? ' or "local"' : ""}. Edit text files on target directly.`,
   };
 }
 
@@ -120,9 +120,9 @@ export function createServer(runtime: Runtime): McpServer {
       const signal = context.mcpReq.signal;
       if (args.action === "list") {
         const discovered = await runtime.discovery.discover(signal);
-        const entries = runtime.ssh.hostStatus(discovered.servers.map((server) => server.host));
+        const entries = runtime.ssh.hostStatus(discovered.servers);
         await runtime.profile.refresh(signal);
-        return attachProfile(textResult(format.hostListText(entries)), args.reread_profile);
+        return attachProfile(textResult(format.hostListText(entries, discovered.warnings)), args.reread_profile);
       }
       if (args.action === "connect") {
         const target = {

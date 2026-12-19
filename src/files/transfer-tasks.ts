@@ -109,7 +109,7 @@ export class TransferTaskManager {
     if (this.closed) {
       throw new ToolError("CONNECTION_LOST", "Transfer admission is closed for this connection");
     }
-    const connectionSignal = this.ssh.connectionSignal(request.connectionId);
+    const connectionSignal = this.ssh.transferSignal(request.connectionId);
     let active = 0;
     let onConnection = 0;
     for (const task of this.tasks.values()) {

@@ -1,10 +1,11 @@
-/** Enumerates literal SSH aliases; an inventory entry is a candidate, never proof of reachability. */
+/** Combine literal SSH aliases, configured adapters and optional local access. */
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { hostField, MAX_HOST_ALIASES, targetAllowed, type Config } from "../config";
-import { ToolError } from "../errors";
-import { resolveTarget } from "./openssh";
+import { MAX_HOST_ALIASES, PROCESS_PREFIX, sshHostField, targetAllowed, type Config, type ProcessTarget } from "../config";
+import { checkAbort, ToolError } from "../errors";
+import { AdapterDiscovery } from "./adapter-discovery";
+import { resolveTarget } from "./targets";
 import { LOCAL_HOST } from "./local";
 
 /** Tokenize configuration words with quoted values, comments, escapes, and keyword=value syntax. */
@@ -133,7 +134,7 @@ export async function configuredHosts(config: Config): Promise<string[]> {
     for (const line of content.split(/\r?\n/)) {
       const [keyword, ...values] = words(line);
       if (keyword?.toLowerCase() === "host") {
-        for (const host of values) if (!/[!*?]/.test(host) && hostField.safeParse(host).success) hosts.add(host);
+        for (const host of values) if (!/[!*?]/.test(host) && sshHostField.safeParse(host).success) hosts.add(host);
         if (hosts.size > MAX_HOST_ALIASES) throw new ToolError("DISCOVERY_FAILED", `More than ${MAX_HOST_ALIASES} literal SSH aliases; narrow the SSH configuration`);
       } else if (keyword?.toLowerCase() === "include") {
         for (let pattern of values) {
@@ -155,33 +156,77 @@ export async function configuredHosts(config: Config): Promise<string[]> {
   return [...hosts].sort();
 }
 
+export type DiscoveredHost = { host: string; label?: string };
+type Inventory = { servers: DiscoveredHost[]; warnings?: string[] };
+
 export class Discovery {
-  constructor(private readonly config: Config) {}
+  constructor(private readonly config: Config, private readonly adapters = new AdapterDiscovery()) {}
 
   /** Return all enumerable candidates allowed by the same endpoint policy as direct connections. */
-  async discover(signal?: AbortSignal): Promise<{ servers: { host: string }[] }> {
-    const enableLocal = this.config.local;
-    const hosts = await configuredHosts(this.config);
-    if (enableLocal && !hosts.includes(LOCAL_HOST)) {
-      hosts.push(LOCAL_HOST);
-      hosts.sort();
-    }
-    // Unrestricted discovery only reads configuration; it does not resolve or connect to hosts.
-    if (this.config.allow === undefined && !this.config.deny.length) {
-      return { servers: hosts.map((host) => ({ host })) };
+  async discover(signal?: AbortSignal): Promise<Inventory> {
+    checkAbort(signal);
+    const ssh = await configuredHosts(this.config);
+    if (this.config.local && !ssh.includes(LOCAL_HOST)) ssh.push(LOCAL_HOST);
+    const hosts: DiscoveredHost[] = ssh.map(host => ({ host }));
+    const providers: [string, ProcessTarget][] = [];
+    for (const [alias, spec] of Object.entries(this.config.targets)) {
+      if (spec.discover) providers.push([alias, spec]);
+      else hosts.push({ host: PROCESS_PREFIX + alias });
     }
 
+    const warnings = await this.appendAdapters(providers, hosts, signal);
+    let servers = hosts;
+    if (this.config.allow === undefined && !this.config.deny.length) {
+      hosts.sort((a, b) => {
+        if (a.host === b.host) return 0;
+        return a.host < b.host ? -1 : 1;
+      });
+    } else {
+      servers = await this.allowed(hosts, signal);
+    }
+    return warnings.length ? { servers, warnings } : { servers };
+  }
+
+  private async appendAdapters(providers: [string, ProcessTarget][], hosts: DiscoveredHost[], signal?: AbortSignal) {
+    const warnings: string[] = [];
+    // One broken provider must not hide SSH or other adapters. Keep diagnostics
+    // in configuration order regardless of which concurrent scan finished first.
+    const scans = await Promise.allSettled(providers.map(([alias, spec]) => this.adapters.list(alias, spec, signal)));
+    checkAbort(signal);
+    let remaining = MAX_HOST_ALIASES;
+    for (const [index, scan] of scans.entries()) {
+      const prefix = providers[index]![0];
+      if (scan.status === "rejected") {
+        const error = scan.reason;
+        if (!(error instanceof ToolError) || error.code === "OPERATION_CANCELLED") throw error;
+        warnings.push(`${prefix}: ${error.message}`);
+        continue;
+      }
+      if (scan.value.hosts.length > remaining) {
+        warnings.push(`${prefix}: Too many discovered hosts. Narrow adapter scope.`);
+        continue;
+      }
+      remaining -= scan.value.hosts.length;
+      if (scan.value.incomplete) warnings.push(`${prefix}: Partial inventory. Check adapter access.`);
+      for (const { name, label } of scan.value.hosts) {
+        hosts.push({ host: `${prefix}/${name}`, ...(label ? { label } : {}) });
+      }
+    }
+
+    return warnings;
+  }
+
+  private async allowed(hosts: DiscoveredHost[], signal?: AbortSignal): Promise<DiscoveredHost[]> {
     // Evaluate restricted targets with bounded concurrency, then restore stable ordering.
-    const servers: { host: string }[] = [];
+    const servers: DiscoveredHost[] = [];
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(4, hosts.length) }, async () => {
       while (next < hosts.length) {
-        const target = { host: hosts[next++]! };
-        const { endpoint } = await resolveTarget(this.config, target, signal, enableLocal);
-        if (targetAllowed(this.config, target, endpoint)) servers.push(target);
+        const entry = hosts[next++]!;
+        const { endpoint } = await resolveTarget(this.config, { host: entry.host }, signal);
+        if (targetAllowed(this.config, entry, endpoint)) servers.push(entry);
       }
     }));
-    servers.sort((a, b) => a.host.localeCompare(b.host));
-    return { servers };
+    return servers.sort((a, b) => a.host.localeCompare(b.host));
   }
 }
